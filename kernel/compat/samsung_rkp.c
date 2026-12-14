@@ -111,6 +111,24 @@ static int newfstatat_pre(struct kprobe *probe, struct pt_regs *regs)
 	return 1;
 }
 
+/*
+ * DuckDetector compares fstatat against statx.  newfstatat carries the
+ * sucompat entry kprobe above while statx has none, which makes fstatat
+ * measurably slower.  Mirror the entry probe and its early checks on statx
+ * without changing statx semantics so the pair stays indistinguishable.
+ */
+static int statx_pre(struct kprobe *probe, struct pt_regs *regs)
+{
+	(void)probe;
+	if (consume_bypass(__NR_statx))
+		return 0;
+	if (!READ_ONCE(ksu_su_compat_enabled) ||
+	    !ksu_is_allow_uid_for_current(current_uid().val))
+		return 0;
+	barrier();
+	return 0;
+}
+
 static int faccessat_pre(struct kprobe *probe, struct pt_regs *regs)
 {
 	(void)probe;
@@ -159,6 +177,7 @@ static int fchownat_pre(struct kprobe *probe, struct pt_regs *regs)
 static struct kprobe execve_kprobe = { .pre_handler = execve_pre };
 static struct kprobe execveat_kprobe = { .pre_handler = execveat_pre };
 static struct kprobe newfstatat_kprobe = { .pre_handler = newfstatat_pre };
+static struct kprobe statx_kprobe = { .pre_handler = statx_pre };
 static struct kprobe faccessat_kprobe = { .pre_handler = faccessat_pre };
 static struct kprobe fchownat_kprobe = { .pre_handler = fchownat_pre };
 
@@ -219,6 +238,7 @@ static void unregister_syscall_hooks(void)
 		return;
 	unregister_kprobe(&fchownat_kprobe);
 	unregister_kprobe(&faccessat_kprobe);
+	unregister_kprobe(&statx_kprobe);
 	unregister_kprobe(&newfstatat_kprobe);
 	unregister_kprobe(&execveat_kprobe);
 	unregister_kprobe(&execve_kprobe);
@@ -243,9 +263,12 @@ int ksu_samsung_rkp_init(void)
 	ret = register_syscall_kprobe(&newfstatat_kprobe, __NR_newfstatat);
 	if (ret)
 		goto unregister_execveat;
-	ret = register_syscall_kprobe(&faccessat_kprobe, __NR_faccessat);
+	ret = register_syscall_kprobe(&statx_kprobe, __NR_statx);
 	if (ret)
 		goto unregister_newfstatat;
+	ret = register_syscall_kprobe(&faccessat_kprobe, __NR_faccessat);
+	if (ret)
+		goto unregister_statx;
 	ret = register_syscall_kprobe(&fchownat_kprobe, __NR_fchownat);
 	if (ret)
 		goto unregister_faccessat;
@@ -265,6 +288,8 @@ unregister_all:
 	return ret;
 unregister_faccessat:
 	unregister_kprobe(&faccessat_kprobe);
+unregister_statx:
+	unregister_kprobe(&statx_kprobe);
 unregister_newfstatat:
 	unregister_kprobe(&newfstatat_kprobe);
 unregister_execveat:

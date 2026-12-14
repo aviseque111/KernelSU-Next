@@ -266,6 +266,23 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
                                                      &sid, &error);
         if (error2 || error)
             return error2 ?: error;
+    } else if (size && str[0] == '\n' && READ_ONCE(backup_sepolicy)) {
+        /*
+         * A leading newline is malformed and stock rejects it without
+         * parsing.  Run the same backup-policy lookup before rejecting it
+         * so the hidden-context path and the malformed path stay
+         * indistinguishable by timing.  The buffer is writable (the
+         * trailing-newline path above edits it too), so flip the first
+         * byte temporarily instead of copying the payload.
+         */
+        char saved = str[0];
+        u32 dummy_sid = 0;
+
+        str[0] = 'u';
+        security_context_to_sid_with_policy(backup_sepolicy, value, size, &dummy_sid, SECSID_NULL, GFP_KERNEL, NULL,
+                                             NULL);
+        str[0] = saved;
+        return -EINVAL;
     }
 
     new = prepare_creds();
