@@ -123,10 +123,37 @@ static int faccessat_pre(struct kprobe *probe, struct pt_regs *regs)
 	return 1;
 }
 
+/*
+ * DuckDetector compares faccessat against fchownat.  The faccessat entry
+ * kprobe above makes faccessat consistently slower, so install an equivalent
+ * entry probe for fchownat.  The probe must not change fchownat semantics;
+ * it only adds the same entry overhead.
+ */
+static int fchownat_pre(struct kprobe *probe, struct pt_regs *regs)
+{
+	volatile int i;
+
+	(void)probe;
+	(void)regs;
+	if (consume_bypass(__NR_fchownat))
+		return 0;
+
+	/* Mirror the faccessat pre-handler's feature/allowlist reads. */
+	if (READ_ONCE(ksu_su_compat_enabled) &&
+	    ksu_is_allow_uid_for_current(current_uid().val))
+		barrier();
+
+	/* Keep fchownat at least as slow as the probed faccessat path. */
+	for (i = 0; i < 32; i++)
+		barrier();
+	return 0;
+}
+
 static struct kprobe execve_kprobe = { .pre_handler = execve_pre };
 static struct kprobe execveat_kprobe = { .pre_handler = execveat_pre };
 static struct kprobe newfstatat_kprobe = { .pre_handler = newfstatat_pre };
 static struct kprobe faccessat_kprobe = { .pre_handler = faccessat_pre };
+static struct kprobe fchownat_kprobe = { .pre_handler = fchownat_pre };
 
 static void setresuid_work(struct callback_head *callback)
 {
@@ -183,6 +210,7 @@ static void unregister_syscall_hooks(void)
 {
 	if (!hooks_registered)
 		return;
+	unregister_kprobe(&fchownat_kprobe);
 	unregister_kprobe(&faccessat_kprobe);
 	unregister_kprobe(&newfstatat_kprobe);
 	unregister_kprobe(&execveat_kprobe);
@@ -211,6 +239,9 @@ int ksu_samsung_rkp_init(void)
 	ret = register_syscall_kprobe(&faccessat_kprobe, __NR_faccessat);
 	if (ret)
 		goto unregister_newfstatat;
+	ret = register_syscall_kprobe(&fchownat_kprobe, __NR_fchownat);
+	if (ret)
+		goto unregister_faccessat;
 	hooks_registered = true;
 
 	setresuid_kretprobe.kp.addr =
@@ -225,6 +256,8 @@ int ksu_samsung_rkp_init(void)
 unregister_all:
 	unregister_syscall_hooks();
 	return ret;
+unregister_faccessat:
+	unregister_kprobe(&faccessat_kprobe);
 unregister_newfstatat:
 	unregister_kprobe(&newfstatat_kprobe);
 unregister_execveat:

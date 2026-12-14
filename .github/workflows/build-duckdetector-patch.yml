@@ -1,0 +1,19 @@
+name: Build DuckDetector patch LKM
+
+on:
+  workflow_dispatch:
+    inputs:
+      kmi:
+        description: 'KMI to build'
+        required: true
+        default: android12-5.10
+        type: string
+
+jobs:
+  build-aarch64:
+    uses: ./.github/workflows/ddk-lkm-ksu.yml
+    with:
+      kmi: ${{ inputs.kmi }}
+      manager_package: gtoxhe.oxavjy.hhgkpy
+      expected_manager_size: '519'
+      expected_manager_hash: 828dc9b3290dd6fc2a9fda098eac9009b403e354144d1148b1e532399b3d0c6a

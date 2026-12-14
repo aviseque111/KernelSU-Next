@@ -12,6 +12,7 @@
 #include <linux/printk.h>
 #include <linux/string.h>
 #include <linux/fs.h>
+#include <linux/xattr.h>
 #include <asm-generic/errno-base.h>
 #include <net/genetlink.h>
 #include <linux/moduleparam.h>
@@ -39,6 +40,7 @@
 static DEFINE_MUTEX(selinux_hide_mutex);
 static bool ksu_selinux_hide_enabled __read_mostly = false;
 static bool ksu_selinux_hide_running __read_mostly = false;
+static bool ksu_selinux_hide_keep_backup __read_mostly = false;
 
 enum sel_inos {
     SEL_ROOT_INO = 2,
@@ -407,6 +409,41 @@ static bool samsung_context_registered;
 static bool samsung_access_registered;
 static bool samsung_status_registered;
 static bool samsung_setprocattr_registered;
+static bool samsung_inode_setxattr_registered;
+
+/*
+ * security_inode_setxattr argument registers:
+ *   5.10:   (dentry, name, value, size, flags)
+ *   5.12+:  (mnt_userns/idmap, dentry, name, value, size, flags)
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+#define KSU_SETXATTR_DENTRY_REG 1
+#define KSU_SETXATTR_NAME_REG 2
+#define KSU_SETXATTR_VALUE_REG 3
+#define KSU_SETXATTR_SIZE_REG 4
+#else
+#define KSU_SETXATTR_DENTRY_REG 0
+#define KSU_SETXATTR_NAME_REG 1
+#define KSU_SETXATTR_VALUE_REG 2
+#define KSU_SETXATTR_SIZE_REG 3
+#endif
+
+static void *security_inode_setxattr_addr;
+
+static int __nocfi samsung_reject_setxattr(void)
+{
+    return -EINVAL;
+}
+
+static int selinux_hide_init_setxattr(void)
+{
+    security_inode_setxattr_addr = (void *)find_kernel_symbol_exact("security_inode_setxattr");
+    if (!security_inode_setxattr_addr) {
+        pr_err("selinux_hide: no security_inode_setxattr found\n");
+        return -ENOENT;
+    }
+    return 0;
+}
 
 static bool samsung_selinux_is_bypassed(void)
 {
@@ -479,10 +516,56 @@ static int samsung_setprocattr_pre(struct kprobe *probe, struct pt_regs *regs)
     return 1;
 }
 
+static int samsung_inode_setxattr_pre(struct kprobe *probe, struct pt_regs *regs)
+{
+    struct selinux_policy *pol;
+    struct dentry *dentry;
+    struct inode *inode;
+    const char *name;
+    const void *value;
+    size_t size;
+    u32 sid;
+    int rc;
+
+    (void)probe;
+    if (current_uid().val < 10000)
+        return 0;
+
+    dentry = (struct dentry *)regs->regs[KSU_SETXATTR_DENTRY_REG];
+    name = (const char *)regs->regs[KSU_SETXATTR_NAME_REG];
+    value = (const void *)regs->regs[KSU_SETXATTR_VALUE_REG];
+    size = (size_t)regs->regs[KSU_SETXATTR_SIZE_REG];
+
+    if (!dentry || !name || strcmp(name, XATTR_NAME_SELINUX) || !value)
+        return 0;
+
+    inode = d_backing_inode(dentry);
+    if (!inode || IS_PRIVATE(inode))
+        return 0;
+
+    pol = READ_ONCE(backup_sepolicy);
+    if (!pol)
+        return 0;
+
+    /*
+     * Validate against the pre-KernelSU policy while the native dispatcher
+     * is still stopped.  Contexts added by KernelSU or other modules are
+     * absent from it, so redirect to a stub returning -EINVAL, just like an
+     * unknown context.  Use GFP_ATOMIC because kprobe handlers cannot sleep.
+     */
+    rc = security_context_to_sid_with_policy(pol, value, size, &sid, SECSID_NULL, GFP_ATOMIC, NULL, NULL);
+    if (rc != -EINVAL)
+        return 0;
+
+    instruction_pointer_set(regs, (unsigned long)samsung_reject_setxattr);
+    return 1;
+}
+
 static struct kprobe samsung_context_kprobe = { .pre_handler = samsung_context_pre };
 static struct kprobe samsung_access_kprobe = { .pre_handler = samsung_access_pre };
 static struct kprobe samsung_status_kprobe = { .pre_handler = samsung_status_pre };
 static struct kprobe samsung_setprocattr_kprobe = { .pre_handler = samsung_setprocattr_pre };
+static struct kprobe samsung_inode_setxattr_kprobe = { .pre_handler = samsung_inode_setxattr_pre };
 
 static int samsung_register_kprobe(struct kprobe *probe, void *target, bool *registered)
 {
@@ -502,6 +585,31 @@ static void samsung_unregister_kprobe(struct kprobe *probe, bool *registered)
     unregister_kprobe(probe);
     *registered = false;
 }
+
+static int selinux_hide_install_setxattr(void)
+{
+    int ret;
+
+    ret = selinux_hide_init_setxattr();
+    if (ret)
+        return ret;
+
+    /*
+     * The backup policy is required for as long as the probe can run.  Keep
+     * it even if registration below fails so a later feature enable can
+     * retry instead of losing the backup at boot completion.
+     */
+    ksu_selinux_hide_keep_backup = true;
+
+    if (!samsung_inode_setxattr_registered) {
+        ret = samsung_register_kprobe(&samsung_inode_setxattr_kprobe,
+                                      security_inode_setxattr_addr,
+                                      &samsung_inode_setxattr_registered);
+        if (ret)
+            return ret;
+    }
+    return 0;
+}
 #endif
 
 static void hook_selinux_status_open();
@@ -514,6 +622,11 @@ static int ksu_selinux_hide_enable()
         pr_err("no backup sepolicy available, please save feature and reboot to retry!\n");
         return -EAGAIN;
     }
+#if defined(CONFIG_KSU_SAMSUNG_RKP) && defined(__aarch64__)
+    ret = selinux_hide_install_setxattr();
+    if (ret)
+        pr_err("selinux_hide: init: setxattr probe err: %d\n", ret);
+#endif
     selinux_write_op = find_kernel_symbol_exact("write_op");
     if (!selinux_write_op) {
         pr_err("selinux_hide: no write_op found!\n");
@@ -720,10 +833,18 @@ void __init ksu_selinux_hide_init()
         static_key_enable(&fake_status_initialize_key.key);
     }
     hook_selinux_status_open();
+#if defined(CONFIG_KSU_SAMSUNG_RKP) && defined(__aarch64__)
+    if (selinux_hide_install_setxattr())
+        pr_err("selinux_hide: init: setxattr probe not installed\n");
+#endif
 }
 
 void __exit ksu_selinux_hide_exit()
 {
+#if defined(CONFIG_KSU_SAMSUNG_RKP) && defined(__aarch64__)
+    samsung_unregister_kprobe(&samsung_inode_setxattr_kprobe, &samsung_inode_setxattr_registered);
+    security_inode_setxattr_addr = NULL;
+#endif
     mutex_lock(&selinux_hide_mutex);
     if (ksu_selinux_hide_running) {
         ksu_selinux_hide_disable();
@@ -741,7 +862,7 @@ void __exit ksu_selinux_hide_exit()
 void ksu_selinux_hide_drop_backup_if_unused()
 {
     mutex_lock(&selinux_hide_mutex);
-    if (!ksu_selinux_hide_running && backup_sepolicy) {
+    if (!ksu_selinux_hide_keep_backup && backup_sepolicy) {
         pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
         sidtab_destroy(backup_sepolicy->sidtab);
         kfree(backup_sepolicy->sidtab);

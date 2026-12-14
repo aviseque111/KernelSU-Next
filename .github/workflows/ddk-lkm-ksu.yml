@@ -44,6 +44,7 @@ jobs:
       env:
         EXPECTED_MANAGER_SIZE: ${{ inputs.expected_manager_size }}
         EXPECTED_MANAGER_HASH: ${{ inputs.expected_manager_hash }}
+        MANAGER_PACKAGE: ${{ inputs.manager_package }}
       run: |
         git config --global --add safe.directory /__w/KernelSU-Next/KernelSU-Next
 
@@ -57,6 +58,9 @@ jobs:
         SAMSUNG_CONFIGS="CONFIG_KSU_SAMSUNG_KDP=y CONFIG_KSU_SAMSUNG_RKP=y CONFIG_KSU_SAMSUNG_DEFEX=y CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y"
         EXTRA_ARGS="$EXTRA_ARGS $SAMSUNG_CONFIGS"
 
+        if [ -n "$MANAGER_PACKAGE" ]; then
+          EXTRA_ARGS="$EXTRA_ARGS KSU_MANAGER_PACKAGE=$MANAGER_PACKAGE"
+        fi
         if [ -n "$EXPECTED_MANAGER_SIZE" ]; then
           EXTRA_ARGS="$EXTRA_ARGS KSU_NEXT_MANAGER_SIZE=$EXPECTED_MANAGER_SIZE"
         fi
@@ -88,6 +92,7 @@ jobs:
       env:
         EXPECTED_MANAGER_SIZE: ${{ inputs.expected_manager_size }}
         EXPECTED_MANAGER_HASH: ${{ inputs.expected_manager_hash }}
+        MANAGER_PACKAGE: ${{ inputs.manager_package }}
       run: |
         cd kernel
         make clean
@@ -120,6 +125,9 @@ jobs:
         echo "=== Building x64 kernelsu.ko for KMI: ${{ inputs.kmi }} ==="
 
         EXTRA_ARGS=""
+        if [ -n "$MANAGER_PACKAGE" ]; then
+          EXTRA_ARGS="$EXTRA_ARGS KSU_MANAGER_PACKAGE=$MANAGER_PACKAGE"
+        fi
         if [ -n "$EXPECTED_MANAGER_SIZE" ]; then
           EXTRA_ARGS="$EXTRA_ARGS KSU_NEXT_MANAGER_SIZE=$EXPECTED_MANAGER_SIZE"
         fi
