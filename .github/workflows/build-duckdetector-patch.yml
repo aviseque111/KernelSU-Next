@@ -2,6 +2,17 @@ name: Build DuckDetector patch LKM
 
 on:
   workflow_dispatch:
+    inputs:
+      manager_size:
+        description: 'Manager signing certificate DER size'
+        required: true
+        default: '519'
+        type: string
+      manager_hash:
+        description: 'Manager signing certificate SHA-256'
+        required: true
+        default: '828dc9b3290dd6fc2a9fda098eac9009b403e354144d1148b1e532399b3d0c6a'
+        type: string
 
 jobs:
   build-aarch64:
@@ -28,8 +39,8 @@ jobs:
           CONFIG_KSU_SAMSUNG_DEFEX=y \
           CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y \
           KSU_MANAGER_PACKAGE=gtoxhe.oxavjy.hhgkpy \
-          KSU_NEXT_MANAGER_SIZE=519 \
-          KSU_NEXT_MANAGER_HASH=828dc9b3290dd6fc2a9fda098eac9009b403e354144d1148b1e532399b3d0c6a
+          KSU_NEXT_MANAGER_SIZE=${{ inputs.manager_size }} \
+          KSU_NEXT_MANAGER_HASH=${{ inputs.manager_hash }}
 
         OUT_DIR="$GITHUB_WORKSPACE/out/aarch64"
         mkdir -p "$OUT_DIR"
