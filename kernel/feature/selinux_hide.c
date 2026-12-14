@@ -276,11 +276,12 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
          * byte temporarily instead of copying the payload.
          */
         char saved = str[0];
-        u32 dummy_sid = 0;
+        u32 dummy_sid = 0, dummy_orig_sid = 0;
+        int dummy_error = 0;
 
         str[0] = 'u';
-        security_context_to_sid_with_policy(backup_sepolicy, value, size, &dummy_sid, SECSID_NULL, GFP_KERNEL, NULL,
-                                             NULL);
+        security_context_to_sid_with_policy(backup_sepolicy, value, size, &dummy_sid, SECSID_NULL, GFP_KERNEL,
+                                             &dummy_orig_sid, &dummy_error);
         str[0] = saved;
         return -EINVAL;
     }
