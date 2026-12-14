@@ -1,0 +1,73 @@
+name: Build DuckDetector ksud
+
+on:
+  workflow_dispatch:
+    inputs:
+      lkm_run_id:
+        description: 'Workflow run ID containing the patched aarch64 LKM artifact'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-aarch64:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout patched source
+      uses: actions/checkout@v7
+      with:
+        ref: duckdetector-patch
+        fetch-depth: 0
+
+    - uses: nttld/setup-ndk@v1
+      id: setup-ndk
+      with:
+        ndk-version: r29
+
+    - name: Download patched LKM
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh run download "${{ inputs.lkm_run_id }}" \
+          -R "${{ github.repository }}" \
+          -n aarch64-android12-5.10-ksu-lkm \
+          -D lkm
+        cp lkm/android12-5.10_kernelsu.ko userspace/ksud/bin/aarch64/
+        ls -la userspace/ksud/bin/aarch64/
+
+    - name: Setup rust
+      run: |
+        rustup update stable
+        rustup target add aarch64-linux-android
+
+    - name: Install cross
+      run: |
+        RUSTFLAGS="" cargo install cross --git https://github.com/cross-rs/cross --rev 66845c1
+
+    - name: Assemble LKM bootstrap
+      run: |
+        clang --target=aarch64-linux-gnu -c -nostdlib \
+          -o userspace/ksud/.lkm_image_bootstrap.o \
+          userspace/ksud/src/lkm_image_bootstrap.S
+
+    - name: Build ksud
+      env:
+        BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android: >
+          --sysroot=${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot
+          -I${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aarch64-linux-android
+          -I${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include
+      run: |
+        CROSS_NO_WARNINGS=0 cross build \
+          --target aarch64-linux-android \
+          --release \
+          --manifest-path userspace/ksud/Cargo.toml
+        ls -la userspace/ksud/target/aarch64-linux-android/release/ksud
+
+    - name: Upload ksud
+      uses: actions/upload-artifact@v7
+      with:
+        name: ksud-aarch64-linux-android-duckdetector
+        path: userspace/ksud/target/aarch64-linux-android/release/ksud
