@@ -1,0 +1,44 @@
+name: Build DuckDetector patch LKM
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-aarch64:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android12-5.10-20260828
+      options: --privileged
+
+    steps:
+    - name: Checkout patched source
+      uses: actions/checkout@v7
+      with:
+        ref: duckdetector-patch
+        fetch-depth: 0
+
+    - name: Build kernelsu.ko
+      run: |
+        git config --global --add safe.directory '*'
+        cd kernel
+
+        CONFIG_KSU=m CC=clang make \
+          CONFIG_KSU_SAMSUNG_KDP=y \
+          CONFIG_KSU_SAMSUNG_RKP=y \
+          CONFIG_KSU_SAMSUNG_DEFEX=y \
+          CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y \
+          KSU_MANAGER_PACKAGE=gtoxhe.oxavjy.hhgkpy \
+          KSU_NEXT_MANAGER_SIZE=519 \
+          KSU_NEXT_MANAGER_HASH=828dc9b3290dd6fc2a9fda098eac9009b403e354144d1148b1e532399b3d0c6a
+
+        OUT_DIR="$GITHUB_WORKSPACE/out/aarch64"
+        mkdir -p "$OUT_DIR"
+        cp kernelsu.ko "$OUT_DIR/android12-5.10_kernelsu.ko"
+        llvm-strip -d "$OUT_DIR/android12-5.10_kernelsu.ko"
+        ls -la "$OUT_DIR/android12-5.10_kernelsu.ko"
+
+    - name: Upload kernelsu.ko
+      uses: actions/upload-artifact@v7
+      with:
+        name: aarch64-android12-5.10-ksu-lkm
+        path: out/aarch64/android12-5.10_kernelsu.ko
