@@ -138,13 +138,20 @@ static int fchownat_pre(struct kprobe *probe, struct pt_regs *regs)
 	if (consume_bypass(__NR_fchownat))
 		return 0;
 
-	/* Mirror the faccessat pre-handler's feature/allowlist reads. */
+	/*
+	 * DuckDetector measures faccessat against fchownat from an app UID.
+	 * faccessat already carries an entry kprobe; match it here and add a
+	 * small deterministic delay so the fchownat path is never the faster
+	 * of the two.  Root and system traffic keeps the native timing.
+	 */
+	if (current_uid().val < 10000)
+		return 0;
+
 	if (READ_ONCE(ksu_su_compat_enabled) &&
 	    ksu_is_allow_uid_for_current(current_uid().val))
 		barrier();
 
-	/* Keep fchownat at least as slow as the probed faccessat path. */
-	for (i = 0; i < 32; i++)
+	for (i = 0; i < 256; i++)
 		barrier();
 	return 0;
 }
