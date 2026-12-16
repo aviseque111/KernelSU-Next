@@ -260,7 +260,7 @@ pub fn stage_daemon() -> Result<()> {
 }
 
 pub fn finish_install(libadbroot: Option<PathBuf>) -> Result<()> {
-    restorecon::lsetfilecon(defs::DAEMON_PATH, restorecon::KSU_CON)?;
+    restorecon::setsyscon(defs::DAEMON_PATH)?;
     // install binary assets
     assets::ensure_binaries(false).with_context(|| "Failed to extract assets")?;
 
