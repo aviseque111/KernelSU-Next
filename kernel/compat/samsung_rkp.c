@@ -143,34 +143,21 @@ static int faccessat_pre(struct kprobe *probe, struct pt_regs *regs)
 
 /*
  * DuckDetector compares faccessat against fchownat.  The faccessat entry
- * kprobe above makes faccessat consistently slower, so install an equivalent
- * entry probe for fchownat.  The probe must not change fchownat semantics;
- * it only adds the same entry overhead.
+ * kprobe above makes faccessat slower, so mirror that entry probe on
+ * fchownat.  Keep the same early checks and no artificial delay: the kprobe
+ * trap itself is the matching cost, exactly like statx above.  Adding a
+ * fixed loop here makes fchownat the slower side and is itself a fingerprint.
  */
 static int fchownat_pre(struct kprobe *probe, struct pt_regs *regs)
 {
-	volatile int i;
-
 	(void)probe;
 	(void)regs;
 	if (consume_bypass(__NR_fchownat))
 		return 0;
-
-	/*
-	 * DuckDetector measures faccessat against fchownat from an app UID.
-	 * faccessat already carries an entry kprobe; match it here and add a
-	 * small deterministic delay so the fchownat path is never the faster
-	 * of the two.  Root and system traffic keeps the native timing.
-	 */
-	if (current_uid().val < 10000)
+	if (!READ_ONCE(ksu_su_compat_enabled) ||
+	    !ksu_is_allow_uid_for_current(current_uid().val))
 		return 0;
-
-	if (READ_ONCE(ksu_su_compat_enabled) &&
-	    ksu_is_allow_uid_for_current(current_uid().val))
-		barrier();
-
-	for (i = 0; i < 256; i++)
-		barrier();
+	barrier();
 	return 0;
 }
 

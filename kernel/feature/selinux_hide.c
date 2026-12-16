@@ -534,45 +534,61 @@ static int samsung_setprocattr_pre(struct kprobe *probe, struct pt_regs *regs)
     return 1;
 }
 
+/*
+ * The socket-context probe only needs the two types KernelSU adds to be
+ * reported as unknown.  Parse the type field of user:role:type:level and
+ * match exactly those names; every other context goes through the native
+ * LSM path unchanged.  This is bounded to the xattr size and does not touch
+ * the backup policy or allocate memory in kprobe context.
+ */
+static bool samsung_context_type_is_ksu(const char *value, size_t size)
+{
+    const char *p, *end, *type, *type_end;
+    size_t len, type_len;
+
+    if (!value || size < 5 || size > 4096)
+        return false;
+
+    len = strnlen(value, size);
+    if (len < 5 || len > 4096)
+        return false;
+
+    end = value + len;
+    p = memchr(value, ':', end - value);
+    if (!p)
+        return false;
+    p++;
+    p = memchr(p, ':', end - p);
+    if (!p)
+        return false;
+    type = ++p;
+    type_end = memchr(type, ':', end - type);
+    if (!type_end)
+        return false;
+
+    type_len = type_end - type;
+    return (type_len == 3 && !memcmp(type, "ksu", 3)) ||
+           (type_len == 8 && !memcmp(type, "ksu_file", 8));
+}
+
 static int samsung_inode_setxattr_pre(struct kprobe *probe, struct pt_regs *regs)
 {
-    struct selinux_policy *pol;
-    struct dentry *dentry;
-    struct inode *inode;
     const char *name;
     const void *value;
     size_t size;
-    u32 sid;
-    int rc;
 
     (void)probe;
     if (current_uid().val < 10000)
         return 0;
 
-    dentry = (struct dentry *)regs->regs[KSU_SETXATTR_DENTRY_REG];
     name = (const char *)regs->regs[KSU_SETXATTR_NAME_REG];
     value = (const void *)regs->regs[KSU_SETXATTR_VALUE_REG];
     size = (size_t)regs->regs[KSU_SETXATTR_SIZE_REG];
 
-    if (!dentry || !name || strcmp(name, XATTR_NAME_SELINUX) || !value)
+    if (!name || strcmp(name, XATTR_NAME_SELINUX) || !value)
         return 0;
 
-    inode = d_backing_inode(dentry);
-    if (!inode || IS_PRIVATE(inode))
-        return 0;
-
-    pol = READ_ONCE(backup_sepolicy);
-    if (!pol)
-        return 0;
-
-    /*
-     * Validate against the pre-KernelSU policy while the native dispatcher
-     * is still stopped.  Contexts added by KernelSU or other modules are
-     * absent from it, so redirect to a stub returning -EINVAL, just like an
-     * unknown context.  Use GFP_ATOMIC because kprobe handlers cannot sleep.
-     */
-    rc = security_context_to_sid_with_policy(pol, value, size, &sid, SECSID_NULL, GFP_ATOMIC, NULL, NULL);
-    if (rc != -EINVAL)
+    if (!samsung_context_type_is_ksu(value, size))
         return 0;
 
     instruction_pointer_set(regs, (unsigned long)samsung_reject_setxattr);
@@ -613,9 +629,9 @@ static int selinux_hide_install_setxattr(void)
         return ret;
 
     /*
-     * The backup policy is required for as long as the probe can run.  Keep
-     * it even if registration below fails so a later feature enable can
-     * retry instead of losing the backup at boot completion.
+     * The context/access hooks below use the backup policy.  Keep it even if
+     * registration below fails so a later feature enable can retry instead of
+     * losing the backup at boot completion.
      */
     ksu_selinux_hide_keep_backup = true;
 
