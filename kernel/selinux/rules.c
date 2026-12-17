@@ -25,17 +25,17 @@ extern int avc_ss_reset(u32 seqno);
 extern int avc_ss_reset(struct selinux_avc *avc, u32 seqno);
 #endif
 // reset avc cache table, otherwise the new rules will not take effect if already denied
-static void reset_avc_cache(u32 seqno)
+static void reset_avc_cache(void)
 {
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
-    avc_ss_reset(seqno);
-    selnl_notify_policyload(seqno);
-    selinux_status_update_policyload(seqno);
+    avc_ss_reset(0);
+    selnl_notify_policyload(0);
+    selinux_status_update_policyload(0);
 #else
     struct selinux_avc *avc = selinux_state.avc;
-    avc_ss_reset(avc, seqno);
-    selnl_notify_policyload(seqno);
-    selinux_status_update_policyload(&selinux_state, seqno);
+    avc_ss_reset(avc, 0);
+    selnl_notify_policyload(0);
+    selinux_status_update_policyload(&selinux_state, 0);
 #endif
     selinux_xfrm_notify_policyload();
 }
@@ -65,7 +65,6 @@ void apply_kernelsu_rules()
     }
 
     db = &pol->policydb;
-    pol->latest_granting = old_pol->latest_granting + 1;
 
     // su is a stock SELinux type; only add the attributes required by root.
     ksu_typeattribute(db, KERNEL_SU_DOMAIN, "mlstrustedsubject");
@@ -139,7 +138,7 @@ void apply_kernelsu_rules()
     synchronize_rcu();
     ksu_destroy_sepolicy(old_pol);
 
-    reset_avc_cache(pol->latest_granting);
+    reset_avc_cache();
 out_unlock:
     mutex_unlock(&selinux_state.policy_mutex);
 }
@@ -511,12 +510,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 
     // Return value ignored: the policy is published either way.
     ksu_policydb_fixup_len(db, "handle_sepolicy");
-    pol->latest_granting = old_pol->latest_granting + 1;
     rcu_assign_pointer(selinux_state.policy, pol);
     synchronize_rcu();
     ksu_destroy_sepolicy(old_pol);
 
-    reset_avc_cache(pol->latest_granting);
+    reset_avc_cache();
     ret = success_cmd_count;
     goto out_unlock;
 
