@@ -253,15 +253,19 @@ fn fd_is_hardened(fd: RawFd, manager_uid: u32, dfroot_uid: Option<u32>) -> bool 
     {
         return false;
     }
+    if read_xattr(fd, ACL_DEFAULT).is_some() {
+        return false;
+    }
     match dfroot_uid {
-        Some(uid) => read_acl(fd).is_some_and(|acl| acl.as_slice() == posix_acl_bytes(uid).as_slice()),
-        None => read_acl(fd).is_none(),
+        Some(uid) => read_xattr(fd, ACL_ACCESS)
+            .is_some_and(|acl| acl.as_slice() == posix_acl_bytes(uid).as_slice()),
+        None => read_xattr(fd, ACL_ACCESS).is_none(),
     }
 }
 
-fn read_acl(fd: RawFd) -> Option<Vec<u8>> {
+fn read_xattr(fd: RawFd, name: &[u8]) -> Option<Vec<u8>> {
     let size =
-        unsafe { libc::fgetxattr(fd, ACL_ACCESS.as_ptr().cast(), std::ptr::null_mut(), 0) };
+        unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), std::ptr::null_mut(), 0) };
     if size < 0 {
         return None;
     }
@@ -269,7 +273,7 @@ fn read_acl(fd: RawFd) -> Option<Vec<u8>> {
     let read = unsafe {
         libc::fgetxattr(
             fd,
-            ACL_ACCESS.as_ptr().cast(),
+            name.as_ptr().cast(),
             buf.as_mut_ptr().cast::<c_void>(),
             buf.len(),
         )

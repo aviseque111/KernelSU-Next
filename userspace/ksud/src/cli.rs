@@ -223,6 +223,9 @@ enum Debug {
 
     /// Get kernel info
     Info,
+
+    /// Reapply manager native library permissions (internal)
+    HardenManagerLibs,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -792,6 +795,7 @@ pub fn run() -> Result<()> {
                 );
                 Ok(())
             }
+            Debug::HardenManagerLibs => crate::manager_lib::harden_manager_libs_once(),
         },
 
         Commands::BootPatch(boot_patch) => crate::boot_patch::patch(boot_patch),
