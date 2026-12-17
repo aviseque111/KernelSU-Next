@@ -49,6 +49,12 @@ pub fn on_post_fs_data() -> Result<()> {
 
     assets::ensure_binaries(true).with_context(|| "Failed to extract bin assets")?;
 
+    // Normal-boot path: harden the manager native-library permissions once
+    // after the kernel module is active (no external boot script required).
+    if let Err(e) = crate::manager_lib::harden_manager_libs_once() {
+        warn!("manager native lib hardening failed: {e:#}");
+    }
+
     // if we are in safe mode, we should disable all modules
     if safe_mode {
         warn!("safe mode, skip post-fs-data scripts and disable all modules!");

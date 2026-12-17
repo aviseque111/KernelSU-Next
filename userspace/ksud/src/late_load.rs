@@ -84,6 +84,12 @@ pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Res
 
     utils::finish_install(None).context("Failed to finish ksud installation")?;
 
+    // DFRoot just gained root and late-loaded KernelSU. Apply the manager
+    // native-library permission hardening natively, once per install.
+    if let Err(e) = crate::manager_lib::harden_manager_libs_once() {
+        warn!("manager native lib hardening failed: {e:#}");
+    }
+
     // 5. Handle module updates
     if let Err(e) = handle_updated_modules() {
         warn!("handle updated modules failed: {e}");
