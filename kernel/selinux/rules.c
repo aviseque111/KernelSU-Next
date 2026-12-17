@@ -30,13 +30,13 @@ static void reset_avc_cache(void)
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
     avc_ss_reset(0);
     selnl_notify_policyload(0);
-    selinux_status_update_policyload(0);
 #else
     struct selinux_avc *avc = selinux_state.avc;
     avc_ss_reset(avc, 0);
     selnl_notify_policyload(0);
-    selinux_status_update_policyload(&selinux_state, 0);
 #endif
+    // Do not touch the SELinux status page: in-place rule updates must keep
+    // its initial boot counters rather than look like a policy reload.
     selinux_xfrm_notify_policyload();
 }
 
