@@ -129,6 +129,9 @@
 #include <linux/percpu.h>
 #include <linux/rcupdate.h>
 #include <linux/spinlock.h>
+#include <linux/seqlock.h> /* lockless readers of the id map */
+#include <linux/bitmap.h>  /* DECLARE_BITMAP / occupancy bitmaps */
+#include <linux/bitops.h>
 #include <linux/slab.h>
 #include <linux/mm.h>		/* kvmalloc()/kvfree() for the keep-list staging buffers */
 #include <linux/string.h>
@@ -164,16 +167,37 @@ static inline bool mh_ptr_plausible(const void *p)
 /* ---- the "which mounts are ours" prefix list: state ----
  * Up here, not next to the control surface further down, because mount_stat() between
  * the two reports the list length and the rescan count - and declaring it below its
- * first use would be a compile error, not a style issue. */
-#define SUS_MOUNT_KEEP_MAX 8
+ * first use would be a compile error, not a style issue.
+ *
+ * 64 prefixes, the upstream cap: the old 8-entry list is outgrown by a modest
+ * container setup.  The live table is an immutable snapshot replaced under
+ * mh_keep_update_lock and read locklessly under RCU, so the show/hide kprobes no
+ * longer take a spinlock for every path test; lengths are stored with the strings
+ * so the hot path does not run strlen() per prefix either. */
+#define SUS_MOUNT_KEEP_MAX 64
 #define SUS_MOUNT_KEEP_LEN 128
 #define SUS_MOUNT_KEEP_CMDLINE (SUS_MOUNT_KEEP_MAX * (SUS_MOUNT_KEEP_LEN + 2) + 32)
 
-static char mount_keep[SUS_MOUNT_KEEP_MAX][SUS_MOUNT_KEEP_LEN];
-static int n_mount_keep;
-static DEFINE_SPINLOCK(mount_keep_lock);
+struct mh_keep_entry {
+    u8 len;
+    char path[SUS_MOUNT_KEEP_LEN];
+};
+
+/* Immutable snapshot, sized to the number of prefixes it holds (flexible
+ * array): the default single-entry list does not pay for 64 slots.  Replaced
+ * under mh_keep_update_lock and retired with kfree_rcu(), so hot-path readers
+ * only need rcu_read_lock() and a stored length. */
+struct mh_keep_table {
+    struct rcu_head rcu;
+    int n;
+    struct mh_keep_entry entries[];
+};
+
+static struct mh_keep_table __rcu *mh_keep_active;
+static DEFINE_MUTEX(mh_keep_update_lock);
 static const char *const mount_keep_default = "/data/adb/";
 static atomic_t n_keep_rescans = ATOMIC_INIT(0);
+static int sus_mount_keep_count(void);
 
 /* How many of the three mount-table hooks (show_vfsstat / show_mountinfo /
  * show_vfsmnt) are armed; 3 is healthy.  1 or 2 means the feature hides fewer files
@@ -373,18 +397,22 @@ static atomic_t n_clone_mnt_rehomed = ATOMIC_INIT(0);
 static atomic_t n_clone_mnt_failed = ATOMIC_INIT(0);
 
 /* Move a protected mount from the stock small-id range into the KSU range and
- * hand the old small id straight back to mnt_id_ida.  Called at clone_mnt()
- * return, i.e. after alloc_vfsmnt() took the small id but before copy_tree()
- * clones the next mount in DFS order: the next visible clone therefore receives
- * the id this hidden clone just released, and no hole is left behind.  The
- * same operation at attach_recursive_mnt() return covers a protected mount
- * created while the module is already loaded. */
-static void sus_mount_rehome_id(struct mount *r)
+ * report the small id it used to own.  The caller decides when that id can go
+ * back to the allocator: copy_tree() clones in DFS order, so while that walk is
+ * in progress the old id is handed to the next visible clone (see the handoff
+ * notes at kr_copy_tree) instead of being released into general allocation and
+ * potentially stolen by an unrelated mount.  Outside such a walk the caller
+ * releases it immediately, exactly like the first fix did.
+ *
+ * Returns the old small id (> 0) on success, 0 when the mount did not need
+ * rehoming, or a negative errno on allocation failure.  On failure the mount
+ * keeps its small id and the caller must not touch any pending handoff id. */
+static int sus_mount_rehome_id(struct mount *r)
 {
     int old_id, new_id;
 
     if (!r || (unsigned int)r->mnt_id >= SUS_MOUNT_KSU_ID_MIN)
-        return;
+        return 0;
     new_id = sus_mount_ida_alloc_atomic();
     if (new_id < (int)DEFAULT_KSU_MNT_ID) {
         if (new_id >= 0)
@@ -392,16 +420,17 @@ static void sus_mount_rehome_id(struct mount *r)
         if (atomic_inc_return(&n_clone_mnt_failed) == 1)
             pr_warn("mount_hide: could not allocate a KSU-range id in probe context (%d); a hidden mount keeps its small id and can leave a mount-id gap\n",
                     new_id);
-        return;
+        return new_id < 0 ? new_id : -ERANGE;
     }
     old_id = r->mnt_id;
     r->mnt_id = new_id;
     /* Drop any fdinfo/statx mapping keyed by the small id before it goes back
      * to mnt_id_ida: rehoming recycles that id just like an unmount does, and
-     * a stale mapping would rewrite the next mount that owns it. */
+     * a stale mapping would rewrite the next mount that owns it.  The actual
+     * release of old_id is the caller's decision (see above). */
     sus_mount_idmap_drop(old_id);
-    sus_mount_ida_release_atomic(old_id);
     atomic_inc(&n_clone_mnt_rehomed);
+    return old_id;
 }
 
 static __nocfi int mh_security_secctx_to_secid(const char *secdata, u32 seclen, u32 *secid)
@@ -478,21 +507,34 @@ static void sus_mount_unregister(void);
  * reads a mount table at all: no reader then holds a mount list to compare the rewritten number
  * against.  A shown_id needs no expiry of its own: an ancestor of its mount cannot be unmounted
  * while the child is alive. */
-/* 1024 slots: a namespace clone or a large multi-module install can hold more
- * than the original 64; overflow is counted and warned once.  The table is
- * sorted by sus_id and compacted on drop, so n_idmap is the live count. */
+/* 1024 slots in 256 hash buckets: the old sorted 1024-entry table did a binary
+ * search plus memmove under one spinlock for every add/drop, and show_pre called
+ * the drop path for every visible non-ours mount.  Readers are lockless now
+ * (global seqcount over the static entry array), and each bucket carries an
+ * occupancy bit so an ordinary id that was never learned skips even the
+ * sequence-counter read loop.  Writes are serialised by idmap_lock; exact
+ * repeats of note_id() return before taking it.  Overflow is counted and
+ * warned once; the live count is atomic. */
 #define SUS_MOUNT_IDMAP_MAX 1024
+#define SUS_MOUNT_IDMAP_BUCKETS 256
+#define SUS_MOUNT_IDMAP_BUCKET_MASK (SUS_MOUNT_IDMAP_BUCKETS - 1)
 
-/* Sorted by sus_id; mnt ids are never 0. */
+/* sus_id is never 0; next is index+1 so 0 terminates a chain / free list. */
 struct sus_mount_idmap_entry {
     int sus_id;
     int shown_id;
     dev_t s_dev;	/* the superblock the mount lived on (see the drop note) */
+    int next;
 };
 
 static struct sus_mount_idmap_entry mount_idmap[SUS_MOUNT_IDMAP_MAX];
-static int n_idmap;
+static int idmap_head[SUS_MOUNT_IDMAP_BUCKETS];		/* entry index+1 */
+static DECLARE_BITMAP(idmap_occ, SUS_MOUNT_IDMAP_BUCKETS);
+static int idmap_free_head;				/* entry index+1 */
+static int idmap_next_alloc;
+static atomic_t n_idmap_live = ATOMIC_INIT(0);
 static DEFINE_SPINLOCK(idmap_lock);
+static seqcount_t idmap_seq = SEQCNT_ZERO(idmap_seq);
 static atomic_t n_idmap_recycled = ATOMIC_INIT(0);	/* stale entries dropped */
 static atomic_t n_idmap_dropped_dev = ATOMIC_INIT(0);	/* dropped at sb teardown */
 static atomic_t n_idmap_full = ATOMIC_INIT(0);		/* failed insert attempts, not distinct mounts */
@@ -502,45 +544,184 @@ static atomic_t n_fdinfo_rewrites = ATOMIC_INIT(0);
 static atomic_t n_statx_hits = ATOMIC_INIT(0);
 static atomic_t n_statx_rewrites = ATOMIC_INIT(0);
 
+static inline u32 mh_hash_id(int id)
+{
+    u32 x = (u32)id;
+
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x & SUS_MOUNT_IDMAP_BUCKET_MASK;
+}
+
+/* Lockless lookup: safe because entries are static and contain no pointers.  A
+ * writer that mutates the chain holds idmap_lock with preemption disabled and
+ * wraps the change in write_seqcount_begin/end; readers retry on a sequence
+ * change.  The loop bound also stops a reader that observed an in-flight
+ * unlink before retrying from walking the free list forever. */
+static bool sus_mount_idmap_lookup(int sus_id, int *shown_out, dev_t *dev_out)
+{
+    u32 b;
+    unsigned int seq;
+    int slot1, steps;
+    bool found;
+
+    if (sus_id <= 0)
+        return false;
+    b = mh_hash_id(sus_id);
+    if (!test_bit((int)b, idmap_occ))
+        return false;
+    for (;;) {
+        seq = read_seqcount_begin(&idmap_seq);
+        found = false;
+        slot1 = READ_ONCE(idmap_head[b]);
+        for (steps = 0; slot1 && steps < SUS_MOUNT_IDMAP_MAX; steps++) {
+            struct sus_mount_idmap_entry *e;
+            int idx = slot1 - 1;
+
+            if (idx < 0 || idx >= SUS_MOUNT_IDMAP_MAX)
+                break;
+            e = &mount_idmap[idx];
+            if (READ_ONCE(e->sus_id) == sus_id) {
+                if (shown_out)
+                    *shown_out = READ_ONCE(e->shown_id);
+                if (dev_out)
+                    *dev_out = READ_ONCE(e->s_dev);
+                found = true;
+                break;
+            }
+            slot1 = READ_ONCE(e->next);
+        }
+        if (!read_seqcount_retry(&idmap_seq, seq))
+            return found;
+    }
+}
+
+static int sus_mount_idmap_live(void)
+{
+    return atomic_read(&n_idmap_live);
+}
+
+/* Writer-side lookup; idmap_lock held. */
+static struct sus_mount_idmap_entry *idmap_find_locked(int sus_id, u32 b,
+                                                       int *prev_idx_out)
+{
+    int prev_idx = -1;
+    int slot1 = idmap_head[b];
+
+    while (slot1) {
+        int idx = slot1 - 1;
+        struct sus_mount_idmap_entry *e;
+
+        if (idx < 0 || idx >= SUS_MOUNT_IDMAP_MAX)
+            break;
+        e = &mount_idmap[idx];
+        if (e->sus_id == sus_id) {
+            if (prev_idx_out)
+                *prev_idx_out = prev_idx;
+            return e;
+        }
+        prev_idx = idx;
+        slot1 = e->next;
+    }
+    return NULL;
+}
+
+static int idmap_alloc_slot_locked(void)
+{
+    int slot;
+
+    if (idmap_free_head) {
+        slot = idmap_free_head - 1;
+        idmap_free_head = mount_idmap[slot].next;
+        return slot;
+    }
+    if (idmap_next_alloc < SUS_MOUNT_IDMAP_MAX)
+        return idmap_next_alloc++;
+    return -1;
+}
+
+/* Caller holds idmap_lock inside write_seqcount_begin/end. */
+static void idmap_unlink_locked(struct sus_mount_idmap_entry *e, int prev_idx, u32 b)
+{
+    int idx = (int)(e - mount_idmap);
+
+    if (prev_idx >= 0)
+        mount_idmap[prev_idx].next = e->next;
+    else
+        idmap_head[b] = e->next;
+    if (!idmap_head[b])
+        clear_bit((int)b, idmap_occ);
+    e->next = idmap_free_head;
+    idmap_free_head = idx + 1;
+    atomic_dec(&n_idmap_live);
+}
+
 static void sus_mount_idmap_add(int sus_id, int shown_id, dev_t s_dev)
 {
     unsigned long flags;
-    int lo, hi, pos;
+    u32 b;
+    int shown;
+    dev_t dev;
+    bool warn_full = false;
 
     if (sus_id <= 0 || shown_id <= 0)
         return;
+    /* Repeated show_pre calls on the same hidden mount repeat the same pair;
+     * do not touch the writer lock when the entry is already exact. */
+    if (sus_mount_idmap_lookup(sus_id, &shown, &dev) &&
+        shown == shown_id && dev == s_dev)
+        return;
+
+    b = mh_hash_id(sus_id);
     spin_lock_irqsave(&idmap_lock, flags);
-    /* Sorted by sus_id: binary search under the lock; inserts/deletes are
-     * scan/teardown/rehome events. */
-    lo = 0; hi = n_idmap;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (mount_idmap[mid].sus_id < sus_id)
-            lo = mid + 1;
-        else
-            hi = mid;
+    {
+        int prev_idx = -1;
+        struct sus_mount_idmap_entry *e = idmap_find_locked(sus_id, b, &prev_idx);
+
+        if (e) {
+            if (e->shown_id == shown_id && e->s_dev == s_dev) {
+                spin_unlock_irqrestore(&idmap_lock, flags);
+                return;
+            }
+            write_seqcount_begin(&idmap_seq);
+            WRITE_ONCE(e->shown_id, shown_id);
+            WRITE_ONCE(e->s_dev, s_dev);
+            write_seqcount_end(&idmap_seq);
+            spin_unlock_irqrestore(&idmap_lock, flags);
+            return;
+        }
     }
-    pos = lo;
-    if (pos < n_idmap && mount_idmap[pos].sus_id == sus_id) {
-        mount_idmap[pos].shown_id = shown_id;
-        mount_idmap[pos].s_dev = s_dev;
-        goto out;
+    {
+        int slot = idmap_alloc_slot_locked();
+
+        if (slot < 0) {
+            /* No slot: sus_mount_shown_for() answers 0 and statx/fdinfo keep the
+             * KSU-range id.  Count it so the overflow is visible on mount_stat. */
+            if (atomic_inc_return(&n_idmap_full) == 1)
+                warn_full = true;
+            spin_unlock_irqrestore(&idmap_lock, flags);
+            if (warn_full)
+                pr_warn("sus_mount: id map full at %d entries - further marked mounts keep their KSU-range id in statx(STATX_MNT_ID) and fdinfo; raise SUS_MOUNT_IDMAP_MAX\n",
+                        SUS_MOUNT_IDMAP_MAX);
+            return;
+        }
+        {
+            struct sus_mount_idmap_entry *e = &mount_idmap[slot];
+
+            write_seqcount_begin(&idmap_seq);
+            WRITE_ONCE(e->sus_id, sus_id);
+            WRITE_ONCE(e->shown_id, shown_id);
+            WRITE_ONCE(e->s_dev, s_dev);
+            e->next = idmap_head[b];
+            WRITE_ONCE(idmap_head[b], slot + 1);
+            set_bit((int)b, idmap_occ);
+            write_seqcount_end(&idmap_seq);
+            atomic_inc(&n_idmap_live);
+        }
     }
-    if (n_idmap >= SUS_MOUNT_IDMAP_MAX) {
-        /* No slot: sus_mount_shown_for() answers 0 and statx/fdinfo keep the
-         * KSU-range id.  Count it so the overflow is visible on mount_stat. */
-        if (atomic_inc_return(&n_idmap_full) == 1)
-            pr_warn("sus_mount: id map full at %d entries - further marked mounts keep their KSU-range id in statx(STATX_MNT_ID) and fdinfo; raise SUS_MOUNT_IDMAP_MAX\n",
-                    SUS_MOUNT_IDMAP_MAX);
-        goto out;
-    }
-    memmove(&mount_idmap[pos + 1], &mount_idmap[pos],
-            (n_idmap - pos) * sizeof(mount_idmap[0]));
-    mount_idmap[pos].sus_id = sus_id;
-    mount_idmap[pos].shown_id = shown_id;
-    mount_idmap[pos].s_dev = s_dev;
-    n_idmap++;
-out:
     spin_unlock_irqrestore(&idmap_lock, flags);
 }
 
@@ -549,19 +730,33 @@ out:
 static void sus_mount_idmap_drop_dev(dev_t s_dev)
 {
     unsigned long flags;
-    int i;
+    int b;
 
     spin_lock_irqsave(&idmap_lock, flags);
-    for (i = 0; i < n_idmap; ) {
-        if (mount_idmap[i].s_dev == s_dev) {
-            memmove(&mount_idmap[i], &mount_idmap[i + 1],
-                    (n_idmap - i - 1) * sizeof(mount_idmap[0]));
-            n_idmap--;
-            atomic_inc(&n_idmap_dropped_dev);
-        } else {
-            i++;
+    write_seqcount_begin(&idmap_seq);
+    for (b = 0; b < SUS_MOUNT_IDMAP_BUCKETS; b++) {
+        int prev_idx = -1;
+        int slot1 = idmap_head[b];
+
+        while (slot1) {
+            int idx = slot1 - 1;
+            struct sus_mount_idmap_entry *e;
+            int next1;
+
+            if (idx < 0 || idx >= SUS_MOUNT_IDMAP_MAX)
+                break;
+            e = &mount_idmap[idx];
+            next1 = e->next;
+            if (e->s_dev == s_dev) {
+                idmap_unlink_locked(e, prev_idx, (u32)b);
+                atomic_inc(&n_idmap_dropped_dev);
+            } else {
+                prev_idx = idx;
+            }
+            slot1 = next1;
         }
     }
+    write_seqcount_end(&idmap_seq);
     spin_unlock_irqrestore(&idmap_lock, flags);
 }
 
@@ -571,24 +766,23 @@ static void sus_mount_idmap_drop_dev(dev_t s_dev)
 static void sus_mount_idmap_drop(int sus_id)
 {
     unsigned long flags;
-    int lo, hi, pos;
+    u32 b;
+    int prev_idx = -1;
+    struct sus_mount_idmap_entry *e;
 
     if (sus_id <= 0)
         return;
+    /* Most show_pre calls are for visible mounts that were never in the map;
+     * that probe is lockless. */
+    if (!sus_mount_idmap_lookup(sus_id, NULL, NULL))
+        return;
+    b = mh_hash_id(sus_id);
     spin_lock_irqsave(&idmap_lock, flags);
-    lo = 0; hi = n_idmap;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (mount_idmap[mid].sus_id < sus_id)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    pos = lo;
-    if (pos < n_idmap && mount_idmap[pos].sus_id == sus_id) {
-        memmove(&mount_idmap[pos], &mount_idmap[pos + 1],
-                (n_idmap - pos - 1) * sizeof(mount_idmap[0]));
-        n_idmap--;
+    e = idmap_find_locked(sus_id, b, &prev_idx);
+    if (e) {
+        write_seqcount_begin(&idmap_seq);
+        idmap_unlink_locked(e, prev_idx, b);
+        write_seqcount_end(&idmap_seq);
         atomic_inc(&n_idmap_recycled);
     }
     spin_unlock_irqrestore(&idmap_lock, flags);
@@ -597,24 +791,26 @@ static void sus_mount_idmap_drop(int sus_id)
 /* 0 means "not one of ours" - mnt_id 0 is never handed out. */
 static int sus_mount_shown_for(int sus_id)
 {
-    unsigned long flags;
-    int lo, hi, shown = 0;
+    int shown = 0;
 
-    if (sus_id <= 0)
-        return 0;
+    if (sus_mount_idmap_lookup(sus_id, &shown, NULL))
+        return shown;
+    return 0;
+}
+
+static void sus_mount_idmap_clear(void)
+{
+    unsigned long flags;
+
     spin_lock_irqsave(&idmap_lock, flags);
-    lo = 0; hi = n_idmap;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (mount_idmap[mid].sus_id < sus_id)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    if (lo < n_idmap && mount_idmap[lo].sus_id == sus_id)
-        shown = mount_idmap[lo].shown_id;
+    write_seqcount_begin(&idmap_seq);
+    memset(idmap_head, 0, sizeof(idmap_head));
+    bitmap_zero(idmap_occ, SUS_MOUNT_IDMAP_BUCKETS);
+    idmap_free_head = 0;
+    idmap_next_alloc = 0;
+    atomic_set(&n_idmap_live, 0);
+    write_seqcount_end(&idmap_seq);
     spin_unlock_irqrestore(&idmap_lock, flags);
-    return shown;
 }
 
 /* Upstream's susfs_get_non_sus_mnt_id_from_mnt(): climb past every marked mount
@@ -657,27 +853,46 @@ static int sus_mount_shown_id(struct mount *mnt)
  * filesystem - hence the kprobe on generic_shutdown_super() that drops every record whose
  * s_dev is going away. */
 #define SUS_MOUNT_DEVNAME_MAX 64
+#define SUS_MOUNT_DEVNAME_STORED (SUS_MOUNT_DEVNAME_MAX - 1)
 #define SUS_MOUNT_IDENT_MAX 1024
+#define SUS_MOUNT_IDENT_BUCKETS 256
+#define SUS_MOUNT_IDENT_BUCKET_MASK (SUS_MOUNT_IDENT_BUCKETS - 1)
+#define SUS_MOUNT_IDENT_F_DEVNAME_OURS 0x01
+#define SUS_MOUNT_IDENT_F_TRUNCATED 0x02
 /* Defined with the scan helpers further down; the identity test needs it here. */
 static bool sus_mount_path_is_ours(const char *s);
 
+/* Compact, hash-indexed records.  The old inline 64-byte devname made every
+ * record ~88 bytes even though most accepted mounts (the YouTube bind, the
+ * meta-overlayfs mount) have a generic block-device source that is never a
+ * fallback key; the devname is now allocated only when devname_is_ours, and
+ * only the copied prefix length.  Key and devname buckets carry occupancy bits,
+ * so a visible mount's lookup is one hash plus a bit test when no record
+ * shares that bucket; the lock is taken only for a possible hit. */
 struct sus_mount_ident {
-    dev_t s_dev;
+    char *devname;		/* allocated only when F_DEVNAME_OURS */
     unsigned long root_ino;	/* 0 = free slot */
-    bool devname_is_ours;
-    /* strscpy() truncates a longer devname; without this flag the record could never match
-     * its own live mount again (a truncated copy is always unequal), silently disabling
-     * this fallback. */
-    bool devname_truncated;
-    char devname[SUS_MOUNT_DEVNAME_MAX];
+    dev_t s_dev;
+    int next_key;		/* bucket/free chain, index+1, 0 = end */
+    int next_name;
+    u8 name_len;
+    u8 flags;
 };
 
 static struct sus_mount_ident mount_ident[SUS_MOUNT_IDENT_MAX];
-static int n_ident;
+static int ident_key_head[SUS_MOUNT_IDENT_BUCKETS];
+static int ident_name_head[SUS_MOUNT_IDENT_BUCKETS];
+static DECLARE_BITMAP(ident_key_occ, SUS_MOUNT_IDENT_BUCKETS);
+static DECLARE_BITMAP(ident_name_occ, SUS_MOUNT_IDENT_BUCKETS);
+static int ident_free_head;
+static int ident_next_alloc;
+static atomic_t n_ident_live_count = ATOMIC_INIT(0);
+static atomic_t n_ident_name_count = ATOMIC_INIT(0);
 static DEFINE_SPINLOCK(ident_lock);
 static atomic_t n_ident_hits = ATOMIC_INIT(0);		/* hidden by identity, not by id */
 static atomic_t n_ident_learned = ATOMIC_INIT(0);	/* ids learned while hiding */
 static atomic_t n_ident_full = ATOMIC_INIT(0);		/* records that found no slot */
+static atomic_t n_ident_name_fail = ATOMIC_INIT(0);	/* devname fallback allocation failures */
 static atomic_t n_ident_dropped_dev = ATOMIC_INIT(0);	/* records dropped at sb teardown */
 static atomic_t n_sb_down = ATOMIC_INIT(0);		/* superblocks seen shut down */
 
@@ -687,93 +902,277 @@ module_param_named(mount_dbg, mount_dbg, int, 0644);
  * hook sees, so "why did identity not match" is answerable from dmesg instead of guessed. */
 static atomic_t n_dbg_logged = ATOMIC_INIT(0);
 
-/* Process context.  Takes no reference on anything (see the note above): the
- * record is three numbers and a string, so a record whose mount is long gone costs
- * nothing and cannot keep a filesystem alive. */
+static inline u32 mh_hash_dev_ino(dev_t s_dev, unsigned long ino)
+{
+    u64 h = ((u64)(u32)s_dev << 32) ^ (u64)ino;
+
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return (u32)h & SUS_MOUNT_IDENT_BUCKET_MASK;
+}
+
+static inline u32 mh_hash_devname(const char *s, size_t len)
+{
+    u32 h = 2166136261u;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        h ^= (u8)s[i];
+        h *= 16777619u;
+    }
+    return h & SUS_MOUNT_IDENT_BUCKET_MASK;
+}
+
+static int sus_mount_ident_live(void)
+{
+    return atomic_read(&n_ident_live_count);
+}
+
+/* Caller holds ident_lock.  Remove one active record from both chains, free its
+ * devname and push the slot on the free list. */
+static void ident_unlink_slot_locked(int idx)
+{
+    struct sus_mount_ident *e = &mount_ident[idx];
+    u32 kb = mh_hash_dev_ino(e->s_dev, e->root_ino);
+    int *link;
+
+    link = &ident_key_head[kb];
+    while (*link) {
+        int cur = *link - 1;
+
+        if (cur == idx) {
+            *link = e->next_key;
+            break;
+        }
+        if (cur < 0 || cur >= SUS_MOUNT_IDENT_MAX)
+            break;
+        link = &mount_ident[cur].next_key;
+    }
+    if (!ident_key_head[kb])
+        clear_bit((int)kb, ident_key_occ);
+    if (e->devname) {
+        u32 nb = mh_hash_devname(e->devname, e->name_len);
+
+        link = &ident_name_head[nb];
+        while (*link) {
+            int cur = *link - 1;
+
+            if (cur == idx) {
+                *link = e->next_name;
+                break;
+            }
+            if (cur < 0 || cur >= SUS_MOUNT_IDENT_MAX)
+                break;
+            link = &mount_ident[cur].next_name;
+        }
+        if (!ident_name_head[nb])
+            clear_bit((int)nb, ident_name_occ);
+        kfree(e->devname);
+        e->devname = NULL;
+        atomic_dec(&n_ident_name_count);
+    }
+    atomic_dec(&n_ident_live_count);
+    e->root_ino = 0;
+    e->flags = 0;
+    e->name_len = 0;
+    e->next_name = 0;
+    e->next_key = ident_free_head;
+    ident_free_head = idx + 1;
+}
+
+/* Process or probe context.  Takes no reference on anything (see the note
+ * above): the record is numbers and a bounded heap string, so a record whose
+ * mount is long gone costs nothing and cannot keep a filesystem alive. */
 static void sus_mount_ident_add(struct mount *r)
 {
     const char *devname = r->mnt_devname;
     struct dentry *root = r->mnt.mnt_root;
     unsigned long ino;
     unsigned long flags;
+    dev_t s_dev;
     bool devname_ours;
-    int i, slot = -1;
+    bool name_fail = false;
+    bool full = false;
+    char *namecopy = NULL;
+    u8 name_len = 0;
+    u8 name_flags = 0;
+    u32 kb;
+    int slot1, i = -1;
 
     if (!root || !root->d_inode)
         return;
     ino = root->d_inode->i_ino;
     if (!ino)
         return;
+    s_dev = r->mnt.mnt_sb->s_dev;
     /* Only a source that is itself a protected path may be a fallback key.  A plain
      * block-device source (/dev/block/dm-52) is the devname of the superblock root
      * mount and every stock bind on it, so it identifies nothing by itself. */
     devname_ours = devname && devname[0] == '/' && sus_mount_path_is_ours(devname);
+    if (devname_ours) {
+        size_t full_len = strlen(devname);
+        size_t copy_len = full_len;
+        bool truncated = false;
+
+        name_flags = SUS_MOUNT_IDENT_F_DEVNAME_OURS;
+        if (full_len >= SUS_MOUNT_DEVNAME_MAX) {
+            copy_len = SUS_MOUNT_DEVNAME_STORED;
+            truncated = true;
+            name_flags |= SUS_MOUNT_IDENT_F_TRUNCATED;
+        }
+        name_len = (u8)copy_len;
+        /* GFP_ATOMIC: the scan calls this under ns_lock / rcu_read_lock and the
+         * attach return runs in kretprobe context. */
+        namecopy = kmalloc(copy_len + 1, GFP_ATOMIC);
+        if (namecopy) {
+            memcpy(namecopy, devname, copy_len);
+            namecopy[copy_len] = '\0';
+        } else {
+            name_flags = 0;
+            name_len = 0;
+            name_fail = true;
+        }
+    }
+    kb = mh_hash_dev_ino(s_dev, ino);
 
     spin_lock_irqsave(&ident_lock, flags);
-    /* Re-check under the lock so two scans cannot both append; a re-enable finds them here. */
-    for (i = 0; i < n_ident; i++) {
-        if (mount_ident[i].s_dev == r->mnt.mnt_sb->s_dev &&
-            mount_ident[i].root_ino == ino)
+    /* Re-check the key bucket under the lock so two scans cannot both add the
+     * same record; a re-enable finds it here. */
+    for (slot1 = ident_key_head[kb]; slot1; ) {
+        int idx = slot1 - 1;
+        struct sus_mount_ident *e;
+
+        if (idx < 0 || idx >= SUS_MOUNT_IDENT_MAX)
+            break;
+        e = &mount_ident[idx];
+        if (e->root_ino == ino && e->s_dev == s_dev)
             goto out;
-        if (!mount_ident[i].root_ino && slot < 0)
-            slot = i;
+        slot1 = e->next_key;
     }
-    if (slot < 0) {
-        if (n_ident >= SUS_MOUNT_IDENT_MAX) {
-            /* Silent truncation is a "registered but not effective" failure; say it once. */
-            if (atomic_inc_return(&n_ident_full) == 1)
-                pr_warn("sus_mount: identity table full (%d), %s is NOT recognised in other namespaces\n",
-                        SUS_MOUNT_IDENT_MAX,
-                        devname ? devname : "(no devname)");
-            goto out;
-        }
-        slot = n_ident;
-        smp_store_release(&n_ident, n_ident + 1);
+    if (ident_free_head) {
+        i = ident_free_head - 1;
+        ident_free_head = mount_ident[i].next_key;
+    } else if (ident_next_alloc < SUS_MOUNT_IDENT_MAX) {
+        i = ident_next_alloc++;
+    } else {
+        full = true;
+        goto out;
     }
     {
-        struct sus_mount_ident *e = &mount_ident[slot];
+        struct sus_mount_ident *e = &mount_ident[i];
 
-        e->s_dev = r->mnt.mnt_sb->s_dev;
-        e->devname_is_ours = devname_ours;
-        if (e->devname_is_ours) {
-            e->devname_truncated = strlen(devname) >= sizeof(e->devname);
-            strscpy(e->devname, devname, sizeof(e->devname));
-        } else {
-            e->devname[0] = '\0';
+        e->devname = namecopy;
+        e->s_dev = s_dev;
+        e->root_ino = ino;
+        e->name_len = name_len;
+        e->flags = name_flags;
+        e->next_key = ident_key_head[kb];
+        e->next_name = 0;
+        ident_key_head[kb] = i + 1;
+        set_bit((int)kb, ident_key_occ);
+        if (namecopy) {
+            u32 nb = mh_hash_devname(namecopy, name_len);
+
+            e->next_name = ident_name_head[nb];
+            ident_name_head[nb] = i + 1;
+            set_bit((int)nb, ident_name_occ);
+            atomic_inc(&n_ident_name_count);
+            namecopy = NULL;
         }
+        atomic_inc(&n_ident_live_count);
         if (mount_dbg)
             MH_LOGI("sus_mount: ident[%d] s_dev=%u root_ino=%lu devname=%s\n",
-                    slot, (unsigned int)e->s_dev, ino,
-                    e->devname_is_ours ? e->devname : "(not a protected path)");
-        /* Set LAST: root_ino != 0 is what makes the record live for the readers. */
-        smp_store_release(&e->root_ino, ino);
+                    i, (unsigned int)e->s_dev, ino,
+                    e->devname ? e->devname : "(not a protected path)");
     }
 out:
     spin_unlock_irqrestore(&ident_lock, flags);
+    kfree(namecopy);
+    if (name_fail && i >= 0) {
+        if (atomic_inc_return(&n_ident_name_fail) == 1)
+            pr_warn("sus_mount: identity devname fallback allocation failed; %s is matched by s_dev+ino only\n",
+                    devname ? devname : "(no devname)");
+    }
+    if (full) {
+        if (atomic_inc_return(&n_ident_full) == 1)
+            pr_warn("sus_mount: identity table full (%d), %s is NOT recognised in other namespaces\n",
+                    SUS_MOUNT_IDENT_MAX,
+                    devname ? devname : "(no devname)");
+    }
 }
 
-/* Interrupt-context safe (kprobe pre_handler): read-only, no sleeping. */
+/* Interrupt-context safe (kprobe pre_handler): lockless occupancy bit test
+ * first, hash lookup only when a bucket can match. */
 static bool sus_mount_ident_match(struct mount *r)
 {
-    int n = smp_load_acquire(&n_ident);
     const char *devname = r->mnt_devname;
     struct dentry *root = r->mnt.mnt_root;
     unsigned long ino = (root && root->d_inode) ? root->d_inode->i_ino : 0;
-    int i;
+    unsigned long flags;
+    dev_t s_dev;
+    u32 kb, nb = 0;
+    bool key_possible, name_possible = false;
+    bool found = false;
+    int slot1;
 
-    for (i = 0; i < n; i++) {
-        const struct sus_mount_ident *e = &mount_ident[i];
-        unsigned long e_ino = smp_load_acquire(&e->root_ino);
+    if (!ino)
+        return false;
+    s_dev = r->mnt.mnt_sb->s_dev;
+    kb = mh_hash_dev_ino(s_dev, ino);
+    key_possible = test_bit((int)kb, ident_key_occ);
+    if (atomic_read(&n_ident_name_count) && devname) {
+        size_t nlen = strnlen(devname, SUS_MOUNT_DEVNAME_STORED);
 
-        if (e_ino && e_ino == ino && e->s_dev == r->mnt.mnt_sb->s_dev)
-            return true;
-        if (e_ino && e->devname_is_ours && devname &&
-            (e->devname_truncated
-                 ? !strncmp(e->devname, devname, sizeof(e->devname) - 1)
-                 : !strcmp(e->devname, devname)))
-            return true;
+        if (nlen) {
+            nb = mh_hash_devname(devname, nlen);
+            name_possible = test_bit((int)nb, ident_name_occ);
+        }
     }
-    return false;
+    if (!key_possible && !name_possible)
+        return false;
+    spin_lock_irqsave(&ident_lock, flags);
+    if (key_possible) {
+        for (slot1 = ident_key_head[kb]; slot1; ) {
+            int idx = slot1 - 1;
+            struct sus_mount_ident *e;
+
+            if (idx < 0 || idx >= SUS_MOUNT_IDENT_MAX)
+                break;
+            e = &mount_ident[idx];
+            if (e->root_ino == ino && e->s_dev == s_dev) {
+                found = true;
+                break;
+            }
+            slot1 = e->next_key;
+        }
+    }
+    if (!found && name_possible) {
+        for (slot1 = ident_name_head[nb]; slot1; ) {
+            int idx = slot1 - 1;
+            struct sus_mount_ident *e;
+
+            if (idx < 0 || idx >= SUS_MOUNT_IDENT_MAX)
+                break;
+            e = &mount_ident[idx];
+            if (e->devname) {
+                if (e->flags & SUS_MOUNT_IDENT_F_TRUNCATED) {
+                    if (!strncmp(e->devname, devname, SUS_MOUNT_DEVNAME_STORED)) {
+                        found = true;
+                        break;
+                    }
+                } else if (!strcmp(e->devname, devname)) {
+                    found = true;
+                    break;
+                }
+            }
+            slot1 = e->next_name;
+        }
+    }
+    spin_unlock_irqrestore(&ident_lock, flags);
+    return found;
 }
 
 /**
@@ -789,12 +1188,36 @@ static void sus_mount_ident_drop_dev(dev_t s_dev)
     int i;
 
     spin_lock_irqsave(&ident_lock, flags);
-    for (i = 0; i < n_ident; i++) {
-        if (smp_load_acquire(&mount_ident[i].root_ino) && mount_ident[i].s_dev == s_dev) {
-            smp_store_release(&mount_ident[i].root_ino, 0);
+    for (i = 0; i < SUS_MOUNT_IDENT_MAX; i++) {
+        if (mount_ident[i].root_ino && mount_ident[i].s_dev == s_dev) {
+            ident_unlink_slot_locked(i);
             atomic_inc(&n_ident_dropped_dev);
         }
     }
+    spin_unlock_irqrestore(&ident_lock, flags);
+}
+
+static void sus_mount_ident_clear(void)
+{
+    unsigned long flags;
+    int i;
+
+    spin_lock_irqsave(&ident_lock, flags);
+    for (i = 0; i < SUS_MOUNT_IDENT_MAX; i++) {
+        if (mount_ident[i].devname) {
+            kfree(mount_ident[i].devname);
+            mount_ident[i].devname = NULL;
+        }
+    }
+    memset(mount_ident, 0, sizeof(mount_ident));
+    memset(ident_key_head, 0, sizeof(ident_key_head));
+    memset(ident_name_head, 0, sizeof(ident_name_head));
+    bitmap_zero(ident_key_occ, SUS_MOUNT_IDENT_BUCKETS);
+    bitmap_zero(ident_name_occ, SUS_MOUNT_IDENT_BUCKETS);
+    ident_free_head = 0;
+    ident_next_alloc = 0;
+    atomic_set(&n_ident_live_count, 0);
+    atomic_set(&n_ident_name_count, 0);
     spin_unlock_irqrestore(&ident_lock, flags);
 }
 
@@ -812,107 +1235,225 @@ static void sus_mount_ident_drop_dev(dev_t s_dev)
  * remain excluded by the anchored prefix test. */
 #define MH_ROOT_MAP_MAX 512
 #define MH_ROOT_PATH_MAX 256
+#define MH_ROOT_MAP_BUCKETS 256
+#define MH_ROOT_MAP_BUCKET_MASK (MH_ROOT_MAP_BUCKETS - 1)
 #define MH_DYNAMIC_PATH_MAX 512
 
+/* Compact records indexed by a hash of s_dev: the old 512-entry array kept a
+ * 256-byte path inline (~134 KiB of .bss) and scanned all of it on every
+ * lookup, including for visible mounts that never match a root map.  The path
+ * is now an exact-size allocation, and an occupancy bitmap answers the common
+ * miss without taking the spinlock. */
 struct mh_root_entry {
+    char *path;
     dev_t s_dev;
-    char path[MH_ROOT_PATH_MAX];	/* empty = free slot */
+    int next;			/* bucket/free chain, index+1, 0 = end */
 };
 
 static struct mh_root_entry mh_root_maps[MH_ROOT_MAP_MAX];
+static int mh_root_head[MH_ROOT_MAP_BUCKETS];
+static DECLARE_BITMAP(mh_root_occ, MH_ROOT_MAP_BUCKETS);
+static int mh_root_free_head;
+static int mh_root_next_alloc;
 static DEFINE_SPINLOCK(mh_root_lock);
+static atomic_t n_root_live = ATOMIC_INIT(0);
 static atomic_t n_root_added = ATOMIC_INIT(0);
 static atomic_t n_root_full = ATOMIC_INIT(0);
+static atomic_t n_root_nomem = ATOMIC_INIT(0);
 static atomic_t n_root_dropped_dev = ATOMIC_INIT(0);
 static atomic_t n_root_lookup_hits = ATOMIC_INIT(0);
+
+static inline u32 mh_hash_dev(dev_t s_dev)
+{
+    u32 x = (u32)s_dev;
+
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x & MH_ROOT_MAP_BUCKET_MASK;
+}
+
+static int mh_root_find_locked(u32 b, dev_t s_dev)
+{
+    int slot1;
+
+    for (slot1 = mh_root_head[b]; slot1; ) {
+        int idx = slot1 - 1;
+        struct mh_root_entry *e;
+
+        if (idx < 0 || idx >= MH_ROOT_MAP_MAX)
+            break;
+        e = &mh_root_maps[idx];
+        if (e->path && e->s_dev == s_dev)
+            return idx;
+        slot1 = e->next;
+    }
+    return -1;
+}
 
 static void mh_root_map_drop_dev(dev_t s_dev)
 {
     unsigned long flags;
-    int i;
+    u32 b = mh_hash_dev(s_dev);
+    int prev_idx = -1;
+    int slot1;
+    int idx;
+    char *free_path = NULL;
 
     spin_lock_irqsave(&mh_root_lock, flags);
-    for (i = 0; i < MH_ROOT_MAP_MAX; i++) {
-        if (mh_root_maps[i].path[0] && mh_root_maps[i].s_dev == s_dev) {
-            mh_root_maps[i].path[0] = '\0';
-            atomic_inc(&n_root_dropped_dev);
+    idx = mh_root_find_locked(b, s_dev);
+    if (idx >= 0) {
+        struct mh_root_entry *e = &mh_root_maps[idx];
+        int cur;
+
+        for (cur = mh_root_head[b]; cur && cur - 1 != idx; ) {
+            int ci = cur - 1;
+
+            if (ci < 0 || ci >= MH_ROOT_MAP_MAX)
+                break;
+            prev_idx = ci;
+            cur = mh_root_maps[ci].next;
         }
+        if (prev_idx >= 0)
+            mh_root_maps[prev_idx].next = e->next;
+        else
+            mh_root_head[b] = e->next;
+        if (!mh_root_head[b])
+            clear_bit((int)b, mh_root_occ);
+        free_path = e->path;
+        e->path = NULL;
+        e->s_dev = 0;
+        e->next = mh_root_free_head;
+        mh_root_free_head = idx + 1;
+        atomic_dec(&n_root_live);
+        atomic_inc(&n_root_dropped_dev);
     }
     spin_unlock_irqrestore(&mh_root_lock, flags);
+    kfree(free_path);
 }
 
-static void mh_root_map_add(dev_t s_dev, const char *path)
+static void mh_root_map_add(dev_t s_dev, const char *path, gfp_t gfp)
 {
     unsigned long flags;
+    char *copy;
     size_t len;
-    int i, slot = -1;
+    u32 b;
+    int slot = -1;
 
     if (!path || path[0] != '/')
         return;
-    len = strlen(path);
-    if (len >= MH_ROOT_PATH_MAX)
+    len = strnlen(path, MH_ROOT_PATH_MAX);
+    if (!len || len >= MH_ROOT_PATH_MAX)
         return;
+    b = mh_hash_dev(s_dev);
+
+    /* The common caller is a scan seeing the same superblock's root again.
+     * Answer that from the existing entry before allocating a path copy.  The
+     * lookup takes the lock so it never races with a concurrent drop/reuse. */
+    if (test_bit((int)b, mh_root_occ)) {
+        spin_lock_irqsave(&mh_root_lock, flags);
+        slot = mh_root_find_locked(b, s_dev);
+        spin_unlock_irqrestore(&mh_root_lock, flags);
+        if (slot >= 0)
+            return;
+    }
+
+    copy = kmemdup(path, len + 1, gfp);
+    if (!copy) {
+        if (atomic_inc_return(&n_root_nomem) == 1)
+            pr_warn("sus_mount: root-map path allocation failed - a later bind on that superblock may not resolve its source-root host path\n");
+        return;
+    }
 
     spin_lock_irqsave(&mh_root_lock, flags);
-    for (i = 0; i < MH_ROOT_MAP_MAX; i++) {
-        if (mh_root_maps[i].path[0]) {
-            /* The first root mount recorded for a superblock is canonical;
-             * a later bind of the same superblock root must not replace it. */
-            if (mh_root_maps[i].s_dev == s_dev)
-                goto out;
-        } else if (slot < 0) {
-            slot = i;
-        }
-    }
-    if (slot < 0) {
+    /* Re-check under the lock: a concurrent recorder may have won the race. */
+    if (mh_root_find_locked(b, s_dev) >= 0)
+        goto dup;
+    if (mh_root_free_head) {
+        slot = mh_root_free_head - 1;
+        mh_root_free_head = mh_root_maps[slot].next;
+    } else if (mh_root_next_alloc < MH_ROOT_MAP_MAX) {
+        slot = mh_root_next_alloc++;
+    } else {
         atomic_inc(&n_root_full);
-        goto out;
+        goto dup;
     }
-    mh_root_maps[slot].s_dev = s_dev;
-    memcpy(mh_root_maps[slot].path, path, len + 1);
-    atomic_inc(&n_root_added);
-out:
+    {
+        struct mh_root_entry *e = &mh_root_maps[slot];
+
+        e->path = copy;
+        e->s_dev = s_dev;
+        e->next = mh_root_head[b];
+        mh_root_head[b] = slot + 1;
+        set_bit((int)b, mh_root_occ);
+        copy = NULL;
+        atomic_inc(&n_root_live);
+        atomic_inc(&n_root_added);
+    }
+dup:
     spin_unlock_irqrestore(&mh_root_lock, flags);
+    kfree(copy);
 }
 
 static bool mh_root_map_lookup(dev_t s_dev, char *out, int outlen)
 {
     unsigned long flags;
+    u32 b;
     bool found = false;
-    int i;
+    int idx;
 
     if (!out || outlen <= 0)
         return false;
+    b = mh_hash_dev(s_dev);
+    if (!test_bit((int)b, mh_root_occ))
+        return false;
     spin_lock_irqsave(&mh_root_lock, flags);
-    for (i = 0; i < MH_ROOT_MAP_MAX; i++) {
-        size_t len;
+    idx = mh_root_find_locked(b, s_dev);
+    if (idx >= 0) {
+        struct mh_root_entry *e = &mh_root_maps[idx];
+        size_t len = strnlen(e->path, MH_ROOT_PATH_MAX);
 
-        if (!mh_root_maps[i].path[0] || mh_root_maps[i].s_dev != s_dev)
-            continue;
-        len = strlen(mh_root_maps[i].path);
         if (len < (size_t)outlen) {
-            memcpy(out, mh_root_maps[i].path, len + 1);
+            memcpy(out, e->path, len + 1);
             found = true;
             atomic_inc(&n_root_lookup_hits);
         }
-        break;
     }
     spin_unlock_irqrestore(&mh_root_lock, flags);
     return found;
 }
 
+static int mh_root_map_count(void)
+{
+    return atomic_read(&n_root_live);
+}
+
 static void mh_root_map_clear(void)
 {
     unsigned long flags;
+    int i;
 
     spin_lock_irqsave(&mh_root_lock, flags);
+    for (i = 0; i < MH_ROOT_MAP_MAX; i++) {
+        kfree(mh_root_maps[i].path);
+        mh_root_maps[i].path = NULL;
+    }
     memset(mh_root_maps, 0, sizeof(mh_root_maps));
+    memset(mh_root_head, 0, sizeof(mh_root_head));
+    bitmap_zero(mh_root_occ, MH_ROOT_MAP_BUCKETS);
+    mh_root_free_head = 0;
+    mh_root_next_alloc = 0;
+    atomic_set(&n_root_live, 0);
     spin_unlock_irqrestore(&mh_root_lock, flags);
 }
 
 /* Record @r's mountpoint when it is the superblock's root mount.  Process or
- * kprobe context; d_path() is called through its resolved wrapper. */
-static void mh_maybe_record_root(struct mount *r, char *buf, int buflen)
+ * kprobe context; d_path() is called through its resolved wrapper.  @gfp is
+ * GFP_ATOMIC from both callers: the namespace scan runs under ns_lock/RCU and
+ * the attach return probe runs in kretprobe context. */
+static void mh_maybe_record_root(struct mount *r, char *buf, int buflen, gfp_t gfp)
 {
     struct path p;
     char *dp;
@@ -928,7 +1469,7 @@ static void mh_maybe_record_root(struct mount *r, char *buf, int buflen)
     dp = sus_mount_d_path(&p, buf, buflen);
     if (IS_ERR_OR_NULL(dp))
         return;
-    mh_root_map_add(r->mnt.mnt_sb->s_dev, dp);
+    mh_root_map_add(r->mnt.mnt_sb->s_dev, dp, gfp);
 }
 
 /* generic_shutdown_super(struct super_block *sb) - fs/super.c, EXPORT_SYMBOL, so
@@ -1333,6 +1874,152 @@ static struct kretprobe kr_clone_ns = {
 };
 static bool kr_clone_ns_ok;
 
+/* ---- copy_tree() small-id handoff ----
+ *
+ * A hidden clone must give back the small id alloc_vfsmnt() just handed it, or
+ * skipping its row leaves that id missing from the visible sequence.  Releasing
+ * it immediately works until another task's mount allocation steals the freed
+ * number before the next clone in THIS tree asks for one; then this tree's
+ * visible mounts are no longer consecutive.  While copy_tree() is on the
+ * current task's stack we therefore keep one pending small id per task:
+ *   - a hidden clone rehomes, keeps the smaller of its old id and the pending
+ *     one, and releases the larger (or simply holds its old id when none was
+ *     pending);
+ *   - a visible clone swaps its own freshly allocated id with a pending id when
+ *     the pending one is smaller, so the visible mount gets the lower number
+ *     and the larger one stays pending for the next sibling;
+ *   - the outer copy_tree() return releases whatever is still pending.
+ * The state is keyed by current, not per-CPU: copy_tree() can sleep and resume
+ * on another CPU.  clone_mnt() calls outside copy_tree() (clone_private_mount,
+ * mnt_clone_internal, __do_loopback's single clone) find no slot and release
+ * their old id immediately.  If the probe or a slot is unavailable the same
+ * immediate release is the fallback; hiding itself never depends on this. */
+#define MH_CLONE_TASK_SLOTS 64
+
+struct mh_clone_task_state {
+    struct task_struct *task;
+    int depth;
+    int pending;		/* small id held for this tree, 0 = none */
+};
+
+static struct mh_clone_task_state mh_clone_tasks[MH_CLONE_TASK_SLOTS];
+static DEFINE_SPINLOCK(mh_clone_task_lock);
+static atomic_t mh_clone_slots_used = ATOMIC_INIT(0);
+static atomic_t n_handoff_trees = ATOMIC_INIT(0);
+static atomic_t n_handoff_full = ATOMIC_INIT(0);
+static atomic_t n_handoff_holds = ATOMIC_INIT(0);
+static atomic_t n_handoff_swaps = ATOMIC_INIT(0);
+static atomic_t n_handoff_released = ATOMIC_INIT(0);
+static atomic_t n_handoff_flushed = ATOMIC_INIT(0);
+static atomic_t n_clone_mnt_released = ATOMIC_INIT(0);
+
+static struct mh_clone_task_state *mh_clone_task_find_locked(void)
+{
+    int i;
+
+    for (i = 0; i < MH_CLONE_TASK_SLOTS; i++)
+        if (mh_clone_tasks[i].task == current)
+            return &mh_clone_tasks[i];
+    return NULL;
+}
+
+/* Safe after probes are unregistered / at module exit: releases every id still
+ * parked in a task slot (normally slots are empty once copy_tree() returns). */
+static void mh_clone_handoff_flush_all(void)
+{
+    int pending[MH_CLONE_TASK_SLOTS];
+    unsigned long flags;
+    int n = 0, i;
+
+    spin_lock_irqsave(&mh_clone_task_lock, flags);
+    for (i = 0; i < MH_CLONE_TASK_SLOTS; i++) {
+        if (mh_clone_tasks[i].pending > 0)
+            pending[n++] = mh_clone_tasks[i].pending;
+        memset(&mh_clone_tasks[i], 0, sizeof(mh_clone_tasks[i]));
+    }
+    atomic_set(&mh_clone_slots_used, 0);
+    spin_unlock_irqrestore(&mh_clone_task_lock, flags);
+    for (i = 0; i < n; i++) {
+        atomic_inc(&n_handoff_flushed);
+        sus_mount_ida_release_atomic(pending[i]);
+    }
+}
+
+struct sus_mount_copy_tree_state {
+    struct mh_clone_task_state *slot;
+};
+
+static int sus_mount_copy_tree_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct sus_mount_copy_tree_state *st = (struct sus_mount_copy_tree_state *)ri->data;
+    unsigned long flags;
+    struct mh_clone_task_state *slot;
+    int i;
+
+    st->slot = NULL;
+    spin_lock_irqsave(&mh_clone_task_lock, flags);
+    slot = mh_clone_task_find_locked();
+    if (slot) {
+        slot->depth++;
+    } else {
+        for (i = 0; i < MH_CLONE_TASK_SLOTS; i++) {
+            if (!mh_clone_tasks[i].task) {
+                slot = &mh_clone_tasks[i];
+                slot->task = current;
+                slot->depth = 1;
+                slot->pending = 0;
+                atomic_inc(&mh_clone_slots_used);
+                atomic_inc(&n_handoff_trees);
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&mh_clone_task_lock, flags);
+    if (!slot) {
+        /* Return 1: no return handler for this instance; clone_mnt() sees no
+         * slot and releases the old small id immediately. */
+        atomic_inc(&n_handoff_full);
+        return 1;
+    }
+    st->slot = slot;
+    return 0;
+}
+
+static int sus_mount_copy_tree_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct sus_mount_copy_tree_state *st = (struct sus_mount_copy_tree_state *)ri->data;
+    struct mh_clone_task_state *slot = st->slot;
+    unsigned long flags;
+    int pending = 0;
+
+    if (!slot)
+        return 0;
+    spin_lock_irqsave(&mh_clone_task_lock, flags);
+    if (slot->task == current && slot->depth > 0) {
+        slot->depth--;
+        if (!slot->depth) {
+            pending = slot->pending;
+            memset(slot, 0, sizeof(*slot));
+            atomic_dec(&mh_clone_slots_used);
+        }
+    }
+    spin_unlock_irqrestore(&mh_clone_task_lock, flags);
+    if (pending > 0) {
+        atomic_inc(&n_handoff_flushed);
+        sus_mount_ida_release_atomic(pending);
+    }
+    return 0;
+}
+
+static struct kretprobe kr_copy_tree = {
+    .kp.symbol_name = "copy_tree",
+    .entry_handler = sus_mount_copy_tree_entry,
+    .handler = sus_mount_copy_tree_ret,
+    .data_size = sizeof(struct sus_mount_copy_tree_state),
+    .maxactive = MH_CLONE_TASK_SLOTS,
+};
+static bool kr_copy_tree_ok;
+
 /* clone_mnt(struct mount *old, struct dentry *root, int flag) builds every
  * copied mount, including every mount in copy_tree()'s DFS walk.  alloc_vfsmnt()
  * inside it has already taken a fresh small id when this return probe runs.
@@ -1343,6 +2030,7 @@ static bool kr_clone_ns_ok;
  * id missing from the visible sequence. */
 struct sus_mount_clone_mnt_state {
     bool hide;
+    struct mh_clone_task_state *slot;
 };
 
 static int sus_mount_clone_mnt_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1353,6 +2041,14 @@ static int sus_mount_clone_mnt_entry(struct kretprobe_instance *ri, struct pt_re
     st->hide = mh_ptr_plausible(old) && sus_mount_is_ours(old);
     if (st->hide)
         atomic_inc(&n_clone_mnt_hidden);
+    st->slot = NULL;
+    if (atomic_read(&mh_clone_slots_used)) {
+        unsigned long flags;
+
+        spin_lock_irqsave(&mh_clone_task_lock, flags);
+        st->slot = mh_clone_task_find_locked();
+        spin_unlock_irqrestore(&mh_clone_task_lock, flags);
+    }
     return 0;
 }
 
@@ -1360,10 +2056,82 @@ static int sus_mount_clone_mnt_ret(struct kretprobe_instance *ri, struct pt_regs
 {
     struct sus_mount_clone_mnt_state *st = (struct sus_mount_clone_mnt_state *)ri->data;
     struct mount *r = (struct mount *)regs_return_value(regs);
+    struct mh_clone_task_state *slot = st->slot;
+    unsigned long flags;
+    int old_id, release_id = 0;
 
-    if (!st->hide || !mh_ptr_plausible(r))
+    if (!mh_ptr_plausible(r))
         return 0;
-    sus_mount_rehome_id(r);
+
+    if (st->hide) {
+        old_id = sus_mount_rehome_id(r);
+        if (old_id <= 0)
+            return 0;	/* already in range, or allocation failed: untouched */
+
+        if (slot) {
+            spin_lock_irqsave(&mh_clone_task_lock, flags);
+            if (slot->task == current && slot->depth > 0) {
+                int pending = slot->pending;
+
+                if (!pending) {
+                    /* First hidden clone in this walk: hold its id so the next
+                     * visible clone can be given it instead of a higher number. */
+                    slot->pending = old_id;
+                    old_id = 0;
+                    atomic_inc(&n_handoff_holds);
+                } else if (old_id < pending) {
+                    /* This clone's id is smaller: keep it for the next visible
+                     * clone and release the larger pending id. */
+                    slot->pending = old_id;
+                    release_id = pending;
+                    old_id = 0;
+                    atomic_inc(&n_handoff_holds);
+                    atomic_inc(&n_handoff_released);
+                } else if (pending < old_id) {
+                    /* Pending stays the smaller one; this fresh id is surplus. */
+                    release_id = old_id;
+                    old_id = 0;
+                    atomic_inc(&n_handoff_released);
+                } else {
+                    /* Cannot happen for two live ids; do not double-free. */
+                    slot->pending = 0;
+                    release_id = old_id;
+                    old_id = 0;
+                    atomic_inc(&n_handoff_released);
+                }
+            }
+            spin_unlock_irqrestore(&mh_clone_task_lock, flags);
+        }
+        if (old_id > 0) {
+            /* Outside copy_tree(), or the slot disappeared: ordinary release. */
+            release_id = old_id;
+            atomic_inc(&n_clone_mnt_released);
+        }
+        if (release_id > 0)
+            sus_mount_ida_release_atomic(release_id);
+        return 0;
+    }
+
+    /* Visible clone: take a smaller pending id if this copy_tree() has one,
+     * and keep the larger of the two as the new pending id. */
+    if (!slot)
+        return 0;
+    spin_lock_irqsave(&mh_clone_task_lock, flags);
+    if (slot->task == current && slot->depth > 0 && slot->pending > 0 &&
+        (int)r->mnt_id > 0 && (unsigned int)r->mnt_id < SUS_MOUNT_KSU_ID_MIN) {
+        int pending = slot->pending;
+        int own_id = (int)r->mnt_id;
+
+        if (pending < own_id) {
+            r->mnt_id = pending;
+            slot->pending = own_id;
+            atomic_inc(&n_handoff_swaps);
+        } else if (own_id < pending) {
+            /* Visible mount already owns the smaller id; leave both as is. */
+            r->mnt_id = own_id;
+        }
+    }
+    spin_unlock_irqrestore(&mh_clone_task_lock, flags);
     return 0;
 }
 
@@ -1419,6 +2187,7 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
     char buf[SUS_MOUNT_NEWMNT_PATH_MAX];
     char relbuf[SUS_MOUNT_NEWMNT_PATH_MAX];
     char *why = NULL;
+    int old_id;
 
     if (!mh_ptr_plausible(r) || (long)regs_return_value(regs) != 0)
         return 0;			/* the attach failed: nothing was mounted */
@@ -1427,7 +2196,7 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
      * mountpoint path to test and no parent chain for the shown id. */
     if (!r->mnt_parent || r->mnt_parent == r)
         return 0;
-    mh_maybe_record_root(r, buf, sizeof(buf));
+    mh_maybe_record_root(r, buf, sizeof(buf), GFP_ATOMIC);
     if (!mh_mount_is_protected(r, buf, sizeof(buf), relbuf, sizeof(relbuf), &why)) {
         atomic_inc(&n_newmnt_pathfail);
         return 0;
@@ -1435,8 +2204,13 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
 
     /* A mount created after the enable also came from alloc_vfsmnt() with a
      * small id.  Rehome it before note_id() computes the shown ancestor id, so
-     * the fdinfo/statx map is keyed by the id the mount actually carries. */
-    sus_mount_rehome_id(r);
+     * the fdinfo/statx map is keyed by the id the mount actually carries.
+     * This handler is outside copy_tree(), so the old id is released here. */
+    old_id = sus_mount_rehome_id(r);
+    if (old_id > 0) {
+        atomic_inc(&n_clone_mnt_released);
+        sus_mount_ida_release_atomic(old_id);
+    }
     sus_mount_ident_add(r);
     sus_mount_note_id(r);
     atomic_inc(&n_newmnt_recorded);
@@ -1653,20 +2427,21 @@ static void sus_mount_fdinfo_disarm(void)
  *
  * vfs_statx() fills stat->mnt_id right after the getattr callback, so the only place a
  * kprobe can change it is the uapi struct the syscall is about to copy out: entry (take the
- * user pointer) plus return (rewrite if the call succeeded).  Two landing points, because
- * "the wrapper is in kallsyms" says nothing about who is really called: __arm64_sys_statx is
- * the syscall entry, do_statx what it delegates to.  The rewrite is idempotent (a rewritten
- * id is not in the table), so arming both is safe, and which one fires is reported
- * separately.
+ * user pointer) plus return (rewrite if the call succeeded).
  *
- * They do NOT read the same register: __arm64_sys_statx is `asmlinkage long
- * __arm64_sys_statx(const struct pt_regs *)`
- * (arch/arm64/include/asm/syscall_wrapper.h), so its buffer is
- * ((struct pt_regs *)regs->regs[0])->regs[4] - reading regs->regs[4] directly works only
- * because the dispatcher leaves x1..x7 untouched, the reason the reboot handler in
- * susfs_supercall.c goes through PT_REAL_REGS.  do_statx(int dfd, const char __user
- * *filename, unsigned flags, unsigned int mask, struct statx __user *buffer) is an ordinary
- * function, so x4 IS the buffer. */
+ * The landing points:
+ *   - do_statx(dfd, filename, flags, mask, buffer) is the ordinary named-path function on
+ *     every target kernel; its buffer is argument 5, i.e. regs[4].
+ *   - from 6.12 statx(2) short-circuits an empty/NULL path into
+ *     do_statx_fd(fd, flags, mask, buffer), whose buffer is argument 4, i.e. regs[3].
+ *     Both entry points are armed so a call reaches exactly one of them.
+ *   - __arm64_sys_statx is `asmlinkage long __arm64_sys_statx(const struct pt_regs *)`
+ *     (arch/arm64/include/asm/syscall_wrapper.h), so its buffer is
+ *     ((struct pt_regs *)regs->regs[0])->regs[4].  It is only a FALLBACK when the primary
+ *     do_statx probe cannot register; arming it alongside a working primary would fire
+ *     twice per call (the syscall wrapper itself, then its callee).
+ * The rewrite is idempotent (a rewritten id is not in the table), and which landing point
+ * fired is reported separately. */
 static atomic_t n_statx_entry = ATOMIC_INIT(0);
 static atomic_t n_statx_ret = ATOMIC_INIT(0);
 static atomic_t n_statx_nobuf = ATOMIC_INIT(0);
@@ -1681,7 +2456,7 @@ static int sus_mount_statx_entry_sys(struct kretprobe_instance *ri, struct pt_re
 
     atomic_inc(&n_statx_entry);
     st->where = 's';
-    st->ubuf = uregs ? (unsigned long)uregs->regs[4] : 0;
+    st->ubuf = mh_ptr_plausible(uregs) ? (unsigned long)uregs->regs[4] : 0;
     return 0;
 }
 
@@ -1694,6 +2469,18 @@ static int sus_mount_statx_entry_do(struct kretprobe_instance *ri, struct pt_reg
     st->ubuf = regs->regs[4];
     return 0;
 }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+static int sus_mount_statx_entry_fd(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct sus_mount_kretprobe_state *st = (struct sus_mount_kretprobe_state *)ri->data;
+
+    atomic_inc(&n_statx_entry);
+    st->where = 'f';
+    st->ubuf = regs->regs[3];
+    return 0;
+}
+#endif
 
 static int sus_mount_statx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -1739,6 +2526,7 @@ static int sus_mount_statx_ret(struct kretprobe_instance *ri, struct pt_regs *re
     return 0;
 }
 
+/* Fallback only: see the note above about not arming it with a working primary. */
 static struct kretprobe kr_statx = {
     .kp.symbol_name = "__arm64_sys_statx",
     .entry_handler = sus_mount_statx_entry_sys,
@@ -1757,64 +2545,59 @@ static struct kretprobe kr_statx_do = {
 };
 static bool kr_statx_do_ok;
 
-/* n_idmap is already the live count (the sorted array is compacted on every
- * drop); kept as its own accessor so mount_stat still reads it under the lock. */
-static int sus_mount_idmap_live(void)
-{
-    unsigned long flags;
-    int i, live = 0;
-
-    spin_lock_irqsave(&idmap_lock, flags);
-    for (i = 0; i < n_idmap; i++)
-        if (mount_idmap[i].sus_id)
-            live++;
-    spin_unlock_irqrestore(&idmap_lock, flags);
-    return live;
-}
-
-static int sus_mount_ident_live(void)
-{
-    unsigned long flags;
-    int i, live = 0;
-
-    spin_lock_irqsave(&ident_lock, flags);
-    for (i = 0; i < READ_ONCE(n_ident); i++)
-        if (smp_load_acquire(&mount_ident[i].root_ino))
-            live++;
-    spin_unlock_irqrestore(&ident_lock, flags);
-    return live;
-}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+static struct kretprobe kr_statx_fd = {
+    .kp.symbol_name = "do_statx_fd",
+    .entry_handler = sus_mount_statx_entry_fd,
+    .handler = sus_mount_statx_ret,
+    .data_size = sizeof(struct sus_mount_kretprobe_state),
+    .maxactive = 16,
+};
+static bool kr_statx_fd_ok;
+#endif
 
 /* Reachability/effect counters, one line per hook: "installed" says nothing about
  * whether the rewrite ever happened. */
 static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
 {
     return scnprintf(buf, PAGE_SIZE,
-                     "idmap=%d/%d  ident=%d/%d  hide=%d su_domain=%d\n"
+                     "idmap=%d/%d  ident=%d/%d  root=%d/%d  hide=%d su_domain=%d\n"
                      "show_probes=%d/3 (show_vfsstat/show_mountinfo/show_vfsmnt)\n"
-                     "ident: hits=%d learned_ids=%d full=%d dropped_dev=%d\n"
+                     "ident: hits=%d learned_ids=%d full=%d name_fail=%d names_live=%d dropped_dev=%d\n"
                      "idmap: recycled_dropped=%d dropped_dev=%d full=%d\n"
+                     "root: added=%d full=%d nomem=%d dropped_dev=%d lookup_hits=%d\n"
                      "sb: down=%d (probe=%d)\n"
                      "clone: walks=%d learned=%d (probe=%d)\n"
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
                      "clone_defer: queued=%d dropped=%d\n"
 #endif
-                     "clone_mnt: hidden=%d rehomed=%d failed=%d (probe=%d)\n"
+                     "clone_mnt: hidden=%d rehomed=%d failed=%d released=%d (probe=%d)\n"
+                     "clone_handoff: trees=%d full=%d holds=%d swaps=%d released=%d flushed=%d (probe=%d)\n"
                      "newmount: seen=%d recorded=%d pathfail=%d (probe=%d)\n"
-                     "keep: prefixes=%d rescans=%d\n"
+                     "keep: prefixes=%d/%d rescans=%d\n"
                      "fdinfo: probes=%d entry=%d hits=%d rewrites=%d nolabel=%d\n"
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
                      "statx: entry=%d ret=%d hits=%d rewrites=%d nobuf=%d err=%d copyfail=%d nomap=%d "
-                     "(sys=%d do=%d)\n",
-                     sus_mount_idmap_live(), n_idmap,
-                     sus_mount_ident_live(), READ_ONCE(n_ident), mount_registered,
-                     (int)sus_mount_is_su_domain(),
+                     "(do=%d fd=%d sys=%d)\n",
+#else
+                     "statx: entry=%d ret=%d hits=%d rewrites=%d nobuf=%d err=%d copyfail=%d nomap=%d "
+                     "(do=%d sys=%d)\n",
+#endif
+                     sus_mount_idmap_live(), SUS_MOUNT_IDMAP_MAX,
+                     sus_mount_ident_live(), SUS_MOUNT_IDENT_MAX,
+                     mh_root_map_count(), MH_ROOT_MAP_MAX,
+                     mount_registered, (int)sus_mount_is_su_domain(),
                      n_show_probes,
                      atomic_read(&n_ident_hits), atomic_read(&n_ident_learned),
-                     atomic_read(&n_ident_full),
+                     atomic_read(&n_ident_full), atomic_read(&n_ident_name_fail),
+                     atomic_read(&n_ident_name_count),
                      atomic_read(&n_ident_dropped_dev),
                      atomic_read(&n_idmap_recycled),
                      atomic_read(&n_idmap_dropped_dev),
                      atomic_read(&n_idmap_full),
+                     atomic_read(&n_root_added), atomic_read(&n_root_full),
+                     atomic_read(&n_root_nomem), atomic_read(&n_root_dropped_dev),
+                     atomic_read(&n_root_lookup_hits),
                      atomic_read(&n_sb_down), (int)kp_sb_down_ok,
                      atomic_read(&n_clone_walks), atomic_read(&n_clone_learned),
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -1822,10 +2605,16 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
 #endif
                      (int)kr_clone_ns_ok,
                      atomic_read(&n_clone_mnt_hidden), atomic_read(&n_clone_mnt_rehomed),
-                     atomic_read(&n_clone_mnt_failed), (int)kr_clone_mnt_ok,
+                     atomic_read(&n_clone_mnt_failed), atomic_read(&n_clone_mnt_released),
+                     (int)kr_clone_mnt_ok,
+                     atomic_read(&n_handoff_trees), atomic_read(&n_handoff_full),
+                     atomic_read(&n_handoff_holds), atomic_read(&n_handoff_swaps),
+                     atomic_read(&n_handoff_released), atomic_read(&n_handoff_flushed),
+                     (int)kr_copy_tree_ok,
                      atomic_read(&n_newmnt_seen), atomic_read(&n_newmnt_recorded),
                      atomic_read(&n_newmnt_pathfail), (int)kr_newmnt_ok,
-                     n_mount_keep, atomic_read(&n_keep_rescans),
+                     sus_mount_keep_count(), SUS_MOUNT_KEEP_MAX,
+                     atomic_read(&n_keep_rescans),
                      n_fdinfo_probes,
                      atomic_read(&n_fdinfo_entry), atomic_read(&n_fdinfo_hits),
                      atomic_read(&n_fdinfo_rewrites),
@@ -1834,7 +2623,11 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      atomic_read(&n_statx_hits), atomic_read(&n_statx_rewrites),
                      atomic_read(&n_statx_nobuf), atomic_read(&n_statx_err),
                      atomic_read(&n_statx_copyfail), atomic_read(&n_statx_nomap),
-                     (int)kr_statx_ok, (int)kr_statx_do_ok);
+                     (int)kr_statx_do_ok,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+                     (int)kr_statx_fd_ok,
+#endif
+                     (int)kr_statx_ok);
 }
 static const struct kernel_param_ops sus_mount_stat_ops = {
     .get = sus_mount_stat_show,
@@ -1926,26 +2719,30 @@ static bool sus_mount_show_armed[SUS_MOUNT_SHOW_N];
  * before a change stay recorded - the list decides what is accepted from now on, not what is
  * already known. */
 
-/* Interrupt/kprobe safe: read-only, no allocation. */
+/* Interrupt/kprobe safe: read-only, no allocation, no spinlock.  The active
+ * snapshot is immutable and every entry carries its length, so this is one
+ * RCU read section and a strncmp per prefix. */
 static bool sus_mount_path_is_ours(const char *s)
 {
-    unsigned long flags;
+    struct mh_keep_table *t;
     bool hit = false;
     int i;
 
     if (!s)
         return false;
+    rcu_read_lock();
+    t = rcu_dereference(mh_keep_active);
+    if (t) {
+        for (i = 0; i < t->n; i++) {
+            const struct mh_keep_entry *e = &t->entries[i];
 
-    spin_lock_irqsave(&mount_keep_lock, flags);
-    for (i = 0; i < n_mount_keep; i++) {
-        size_t len = strlen(mount_keep[i]);
-
-        if (len && !strncmp(s, mount_keep[i], len)) {
-            hit = true;
-            break;
+            if (e->len && !strncmp(s, e->path, e->len)) {
+                hit = true;
+                break;
+            }
         }
     }
-    spin_unlock_irqrestore(&mount_keep_lock, flags);
+    rcu_read_unlock();
     return hit;
 }
 
@@ -1997,7 +2794,7 @@ static bool sus_mount_path_is_ours(const char *s)
  * lock held.  A batch that is not fully used is handed back to the same allocator
  * afterwards (allocated and freed there, so the pairing the kernel expects stays
  * intact). */
-#define SUS_MOUNT_ID_BATCH 8
+#define SUS_MOUNT_ID_BATCH 64
 /* Initial cap 16; the walk sets the effective cap and SUS_MOUNT_MAX_SCAN bounds its cost. */
 #define SUS_MOUNT_SCAN_PASSES 16
 #define SUS_MOUNT_SCAN_PASSES_MAX 256
@@ -2008,46 +2805,121 @@ static int sus_mount_mark_ksu_mounts(void);	/* changing the list rescans */
 
 static int sus_mount_keep_parse(const char *val, char dst[][SUS_MOUNT_KEEP_LEN], int max)
 {
-	char buf[SUS_MOUNT_KEEP_CMDLINE];
-	const char *p;
-	int n = 0;
+    const char *p = val;
+    int n = 0;
 
-	strscpy(buf, val, sizeof(buf));
-	p = buf;
-	while (*p) {
-		char *tok;
-		int len;
+    if (!val)
+        return -EINVAL;
+    while (*p) {
+        const char *tok;
+        int len;
 
-		while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r')
-			p++;
-		if (!*p)
-			break;
-		tok = (char *)p;
-		while (*p && *p != ' ' && *p != ',' && *p != '\t' && *p != '\n' && *p != '\r')
-			p++;
-		len = (int)(p - tok);
-		if (len <= 0)
-			continue;
-		if (len >= SUS_MOUNT_KEEP_LEN)
-			return -ENAMETOOLONG;
-		if (n >= max)
-			return -ENOSPC;
-		memcpy(dst[n], tok, len);
-		dst[n][len] = '\0';
-		n++;
-	}
-	return n;
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r')
+            p++;
+        if (!*p)
+            break;
+        tok = p;
+        while (*p && *p != ' ' && *p != ',' && *p != '\t' && *p != '\n' && *p != '\r')
+            p++;
+        len = (int)(p - tok);
+        if (len <= 0)
+            continue;
+        if (len >= SUS_MOUNT_KEEP_LEN)
+            return -ENAMETOOLONG;
+        if (n >= max)
+            return -ENOSPC;
+        memcpy(dst[n], tok, len);
+        dst[n][len] = '\0';
+        n++;
+    }
+    return n;
 }
 
-static void sus_mount_keep_commit(char dst[][SUS_MOUNT_KEEP_LEN], int n)
+/* Caller holds mh_keep_update_lock.  Publishes @t (NULL clears the list) and
+ * retires the previous immutable snapshot through RCU. */
+static void mh_keep_swap_locked(struct mh_keep_table *t)
 {
-	unsigned long flags;
+    struct mh_keep_table *old =
+        rcu_dereference_protected(mh_keep_active, 1);
 
-	spin_lock_irqsave(&mount_keep_lock, flags);
-	memset(mount_keep, 0, sizeof(mount_keep));
-	memcpy(mount_keep, dst, (size_t)n * SUS_MOUNT_KEEP_LEN);
-	n_mount_keep = n;
-	spin_unlock_irqrestore(&mount_keep_lock, flags);
+    rcu_assign_pointer(mh_keep_active, t);
+    if (old)
+        kfree_rcu(old, rcu);
+}
+
+static int mh_keep_publish_locked(char dst[][SUS_MOUNT_KEEP_LEN], int n)
+{
+    struct mh_keep_table *t;
+    size_t bytes;
+    int i, out_n = 0;
+
+    if (n < 0)
+        n = 0;
+    if (n > SUS_MOUNT_KEEP_MAX)
+        n = SUS_MOUNT_KEEP_MAX;
+    if (!n) {
+        mh_keep_swap_locked(NULL);
+        return 0;
+    }
+    bytes = sizeof(*t) + (size_t)n * sizeof(struct mh_keep_entry);
+    t = kzalloc(bytes, GFP_KERNEL);
+    if (!t) {
+        pr_warn("sus_mount: could not allocate prefix table for %d entr(ies) - list unchanged\n",
+                n);
+        return -ENOMEM;
+    }
+    for (i = 0; i < n; i++) {
+        size_t len = strnlen(dst[i], SUS_MOUNT_KEEP_LEN);
+
+        if (!len)
+            continue;
+        if (len >= SUS_MOUNT_KEEP_LEN)
+            len = SUS_MOUNT_KEEP_LEN - 1;
+        memcpy(t->entries[out_n].path, dst[i], len);
+        t->entries[out_n].path[len] = '\0';
+        t->entries[out_n].len = (u8)len;
+        out_n++;
+    }
+    if (!out_n) {
+        kfree(t);
+        mh_keep_swap_locked(NULL);
+        return 0;
+    }
+    t->n = out_n;
+    mh_keep_swap_locked(t);
+    return 0;
+}
+
+static int mh_keep_publish_default_locked(void)
+{
+    struct mh_keep_table *t;
+    size_t len = strlen(mount_keep_default);
+
+    t = kzalloc(sizeof(*t) + sizeof(struct mh_keep_entry), GFP_KERNEL);
+    if (!t) {
+        pr_warn("sus_mount: could not allocate the default prefix table\n");
+        return -ENOMEM;
+    }
+    if (len >= SUS_MOUNT_KEEP_LEN)
+        len = SUS_MOUNT_KEEP_LEN - 1;
+    memcpy(t->entries[0].path, mount_keep_default, len);
+    t->entries[0].path[len] = '\0';
+    t->entries[0].len = (u8)len;
+    t->n = 1;
+    mh_keep_swap_locked(t);
+    return 0;
+}
+
+static int sus_mount_keep_count(void)
+{
+    struct mh_keep_table *t;
+    int n;
+
+    rcu_read_lock();
+    t = rcu_dereference(mh_keep_active);
+    n = t ? t->n : 0;
+    rcu_read_unlock();
+    return n;
 }
 
 static void sus_mount_keep_rescan(void)
@@ -2072,14 +2944,16 @@ static void sus_mount_keep_rescan(void)
  * 'sus_mount_keep_command' [-Werror,-Wframe-larger-than]", and -Wframe-larger-than is an
  * error in the 6.6 GKI build.  They are kvmalloc'd instead: every caller here is a proc/sysfs
  * write handler or module_param setter, i.e. process context that may sleep, so GFP_KERNEL is
- * safe.  The command semantics are unchanged - the early returns now go through @out. */
+ * safe.  The list itself is an RCU-swapped snapshot, so the hot path never takes this lock. */
 static int sus_mount_keep_command(const char *val, bool bare_list)
 {
 	char *cmd;
 	char (*staged)[SUS_MOUNT_KEEP_LEN];
 	const char *arg;
+	struct mh_keep_table *t;
 	int i, n;
 	int rc = 0;
+	bool rescan = false;
 
 	cmd = kvmalloc(SUS_MOUNT_KEEP_CMDLINE, GFP_KERNEL);
 	staged = kvmalloc_array(SUS_MOUNT_KEEP_MAX, SUS_MOUNT_KEEP_LEN, GFP_KERNEL);
@@ -2094,14 +2968,19 @@ static int sus_mount_keep_command(const char *val, bool bare_list)
 		cmd[i] = '\0';
 
 	if (!strcmp(cmd, "reset")) {
-		strscpy(staged[0], mount_keep_default, SUS_MOUNT_KEEP_LEN);
-		sus_mount_keep_commit(staged, 1);
-		sus_mount_keep_rescan();
+		mutex_lock(&mh_keep_update_lock);
+		rc = mh_keep_publish_default_locked();
+		mutex_unlock(&mh_keep_update_lock);
+		if (rc)
+			goto out;
+		rescan = true;
 		MH_LOGI("sus_mount: prefix list reset to the default\n");
 		goto out;
 	}
 	if (!strcmp(cmd, "clear")) {
-		sus_mount_keep_commit(staged, 0);
+		mutex_lock(&mh_keep_update_lock);
+		mh_keep_swap_locked(NULL);
+		mutex_unlock(&mh_keep_update_lock);
 		MH_LOGI("sus_mount: prefix list cleared (no new mount is accepted by path)\n");
 		goto out;
 	}
@@ -2111,13 +2990,18 @@ static int sus_mount_keep_command(const char *val, bool bare_list)
 			rc = n;
 			goto out;
 		}
-		sus_mount_keep_commit(staged, n);
-		sus_mount_keep_rescan();
+		mutex_lock(&mh_keep_update_lock);
+		rc = mh_keep_publish_locked(staged, n);
+		mutex_unlock(&mh_keep_update_lock);
+		if (rc)
+			goto out;
+		rescan = true;
 		MH_LOGI("sus_mount: prefix list set to %d entr(ies)\n", n);
 		goto out;
 	}
 	if (!strncmp(cmd, "add ", 4) || !strncmp(cmd, "del ", 4)) {
 		bool adding = (cmd[0] == 'a');
+		bool found = false;
 
 		arg = cmd + 4;
 		while (*arg == ' ')
@@ -2127,43 +3011,52 @@ static int sus_mount_keep_command(const char *val, bool bare_list)
 			goto out;
 		}
 
-		spin_lock(&mount_keep_lock);
-		n = n_mount_keep;
+		mutex_lock(&mh_keep_update_lock);
+		t = rcu_dereference_protected(mh_keep_active, 1);
+		n = t ? t->n : 0;
 		if (n > SUS_MOUNT_KEEP_MAX)
 			n = SUS_MOUNT_KEEP_MAX;
-		memcpy(staged, mount_keep, (size_t)n * SUS_MOUNT_KEEP_LEN);
-		spin_unlock(&mount_keep_lock);
+		for (i = 0; i < n; i++) {
+			size_t len = t->entries[i].len;
 
-		{
-			bool found = false;
-
-			for (i = 0; i < n; i++) {
-				if (strcmp(staged[i], arg))
-					continue;
-				found = true;
-				if (adding)
-					goto out;
-				memmove(&staged[i], &staged[i + 1],
-					(size_t)(n - i - 1) * SUS_MOUNT_KEEP_LEN);
-				n--;
+			if (len >= SUS_MOUNT_KEEP_LEN)
+				len = SUS_MOUNT_KEEP_LEN - 1;
+			memcpy(staged[i], t->entries[i].path, len);
+			staged[i][len] = '\0';
+		}
+		for (i = 0; i < n; i++) {
+			if (strcmp(staged[i], arg))
+				continue;
+			found = true;
+			if (adding)
 				break;
-			}
-			if (adding) {
-				if (found)
-					goto out;
-				if (n >= SUS_MOUNT_KEEP_MAX) {
-					rc = -ENOSPC;
-					goto out;
-				}
-				strscpy(staged[n], arg, SUS_MOUNT_KEEP_LEN);
-				n++;
-			} else if (!found) {
-				rc = -ENOENT;
+			memmove(&staged[i], &staged[i + 1],
+				(size_t)(n - i - 1) * SUS_MOUNT_KEEP_LEN);
+			n--;
+			break;
+		}
+		if (adding) {
+			if (found) {
+				mutex_unlock(&mh_keep_update_lock);
 				goto out;
 			}
+			if (n >= SUS_MOUNT_KEEP_MAX) {
+				rc = -ENOSPC;
+				mutex_unlock(&mh_keep_update_lock);
+				goto out;
+			}
+			strscpy(staged[n], arg, SUS_MOUNT_KEEP_LEN);
+			n++;
+		} else if (!found) {
+			rc = -ENOENT;
+			mutex_unlock(&mh_keep_update_lock);
+			goto out;
 		}
-		sus_mount_keep_commit(staged, n);
-		sus_mount_keep_rescan();
+		rc = mh_keep_publish_locked(staged, n);
+		mutex_unlock(&mh_keep_update_lock);
+		if (rc)
+			goto out;
+		rescan = true;
 		MH_LOGI("sus_mount: %s %s -> %d prefix(es)\n", adding ? "add" : "del", arg, n);
 		goto out;
 	}
@@ -2177,57 +3070,59 @@ static int sus_mount_keep_command(const char *val, bool bare_list)
 		rc = n;
 		goto out;
 	}
-	sus_mount_keep_commit(staged, n);
-	sus_mount_keep_rescan();
+	mutex_lock(&mh_keep_update_lock);
+	rc = mh_keep_publish_locked(staged, n);
+	mutex_unlock(&mh_keep_update_lock);
+	if (rc)
+		goto out;
+	rescan = true;
 	MH_LOGI("sus_mount: prefix list set to %d entr(ies)\n", n);
 
 out:
 	kvfree(staged);
 	kvfree(cmd);
+	if (!rc && rescan)
+		sus_mount_keep_rescan();
 	return rc;
 }
 
 static int sus_mount_keep_format(char *buf, size_t size)
 {
+	struct mh_keep_table *t;
 	int n = 0;
-	int i;
+	int i, count;
 
+	rcu_read_lock();
+	t = rcu_dereference(mh_keep_active);
+	count = t ? t->n : 0;
 	n += scnprintf(buf + n, size - n,
 		"mount prefixes: %d/%d, rescans=%d, recorded=%d, hidden_by_identity=%d, learned_ids=%d\n",
-		n_mount_keep, SUS_MOUNT_KEEP_MAX, atomic_read(&n_keep_rescans),
+		count, SUS_MOUNT_KEEP_MAX, atomic_read(&n_keep_rescans),
 		atomic_read(&n_newmnt_recorded), atomic_read(&n_ident_hits),
 		atomic_read(&n_ident_learned));
 	n += scnprintf(buf + n, size - n, "prefixes:");
-	for (i = 0; i < n_mount_keep && n < (int)size - 64; i++)
-		n += scnprintf(buf + n, size - n, " %s", mount_keep[i]);
-	if (!n_mount_keep)
+	if (t) {
+		for (i = 0; i < t->n && n < (int)size - 64; i++)
+			n += scnprintf(buf + n, size - n, " %s", t->entries[i].path);
+	}
+	if (!count)
 		n += scnprintf(buf + n, size - n, " (none - only KSU-range ids are hidden)");
 	n += scnprintf(buf + n, size - n, "\n");
+	rcu_read_unlock();
 	return n;
 }
 
 /* ---- insmod parameters must not touch the guard-protected side --------------------------------
  * module_param_cb()'s setter runs during load_module()'s parse_args(), i.e. BEFORE susfs_init() has
- * reached susfs_imports_guard() and before this layer is up.  sus_mount_keep_command() is not
- * import-free: committing the list takes spin_lock_irqsave(&mount_keep_lock) and the rescan walks the
- * mount namespace - and _raw_spin_lock_irqsave is one of the imports the guard's table covers
- * (imports_guard.c), so a loader that left it at zero jumped to address 0 before anything could refuse
- * the load.  The setter therefore validates the shape and caches the raw value, and
- * susfs_sus_mount_init() applies it through the same entry point once the guard has passed.
- * mount_keep_ready marks the point after which the setter applies live, and sus_mount_keep_param_lock
- * keeps the two orders from interleaving (the commit replaces the list, so a write landing between
- * "ready = true" and the cached apply must not be clobbered by the older value).  (That guard table is
- * not the whole import set: ordinary exports such as strscpy/kvmalloc are the loader's and the
- * build-time System.map gate's business, so the validation below may use them.)
- *
- * One entry of that table is still reached from here on purpose: sus_mount_keep_param_lock is taken in
- * parse_args(), and mutex_lock/mutex_unlock are in that table as well - so a loader that left those two
- * at zero would jump to address 0 before susfs_init() could refuse the load.  It is not removable by a
- * local change: the mutex is what orders "cache the value" against "apply the cached value", and the
- * other mutual-exclusion primitives available here (_raw_spin_lock*, __rcu_read_*) are in that table
- * too.  Closing it needs a lock-free publication of the cached value (store, then re-check the ready
- * flag and apply live), which is a change of its own. */
-static char mount_keep_pending[SUS_MOUNT_KEEP_CMDLINE];
+ * reached susfs_imports_guard() and before this layer is up.  Applying a prefix-list change and its
+ * rescan is not import-free: it takes mutexes, allocates and walks the mount namespace, so the
+ * setter validates the shape and caches the raw value, and mount_hide_layer_init() applies it
+ * through the same entry point once the hooks are armed.  mount_keep_ready marks the point after
+ * which the setter applies live, and sus_mount_keep_param_lock keeps the two orders from
+ * interleaving (the change replaces the list, so a write landing between "ready = true" and the
+ * cached apply must not be clobbered by the older value).  The cached value is a heap copy rather
+ * than an 8 KiB static buffer, and is consumed/freed once applied. */
+static char *mount_keep_pending;
 static bool mount_keep_pending_given;
 static bool mount_keep_ready;
 static DEFINE_MUTEX(sus_mount_keep_param_lock);
@@ -2294,6 +3189,8 @@ static bool sus_mount_keep_value_empty(const char *val)
 
 static int sus_mount_keep_param_set(const char *val, const struct kernel_param *kp)
 {
+	char *copy;
+	size_t len;
 	int rc;
 
 	mutex_lock(&sus_mount_keep_param_lock);
@@ -2309,23 +3206,57 @@ static int sus_mount_keep_param_set(const char *val, const struct kernel_param *
 		return (empty || too_long) ? -EINVAL : sus_mount_keep_command(val, true);
 	}
 
-	/* parse_args(): validate and cache only - see mount_keep_pending.  Validate the value itself, not a
-	 * copy that was already truncated to the cache size. */
-	if (strlen(val) >= sizeof(mount_keep_pending)) {
+	/* parse_args(): copy, validate and cache only - see mount_keep_pending. */
+	len = strlen(val);
+	if (len >= SUS_MOUNT_KEEP_CMDLINE) {
 		mutex_unlock(&sus_mount_keep_param_lock);
 		return -EINVAL;
 	}
-	strscpy(mount_keep_pending, val, sizeof(mount_keep_pending));
-	rc = sus_mount_keep_check(mount_keep_pending);
-	if (!rc)
+	copy = kmalloc(len + 1, GFP_KERNEL);
+	if (!copy) {
+		mutex_unlock(&sus_mount_keep_param_lock);
+		return -ENOMEM;
+	}
+	memcpy(copy, val, len + 1);
+	rc = sus_mount_keep_check(copy);
+	if (!rc) {
+		char *old = mount_keep_pending;
+
+		mount_keep_pending = copy;
 		mount_keep_pending_given = true;
+		copy = old;
+	}
 	mutex_unlock(&sus_mount_keep_param_lock);
+	kfree(copy);
 	return rc;
 }
 
 static int sus_mount_keep_param_get(char *buf, const struct kernel_param *kp)
 {
 	return sus_mount_keep_format(buf, PAGE_SIZE);
+}
+
+/* Module teardown / failed init: retire the active RCU snapshot and free any
+ * still-cached insmod value.  No probes read it after this returns. */
+static void sus_mount_keep_free_all(void)
+{
+	struct mh_keep_table *old;
+	char *pending;
+
+	mutex_lock(&mh_keep_update_lock);
+	old = rcu_dereference_protected(mh_keep_active, 1);
+	rcu_assign_pointer(mh_keep_active, NULL);
+	mutex_unlock(&mh_keep_update_lock);
+	if (old) {
+		synchronize_rcu();
+		kfree(old);
+	}
+	mutex_lock(&sus_mount_keep_param_lock);
+	pending = mount_keep_pending;
+	mount_keep_pending = NULL;
+	mount_keep_pending_given = false;
+	mutex_unlock(&sus_mount_keep_param_lock);
+	kfree(pending);
 }
 
 static const struct kernel_param_ops sus_mount_keep_ops = {
@@ -2336,18 +3267,27 @@ static const struct kernel_param_ops sus_mount_keep_ops = {
  * parameter; this standalone LKM exposes no /proc/susfs_* node. */
 module_param_cb(hide_mounts, &sus_mount_keep_ops, NULL, 0600);
 
-static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long min,
+/* Per-call scratch for sus_mount_mark_ksu_mounts(): allocated once and reused
+ * across passes instead of living on the stack.  With 64 ids per pass the old
+ * 8-entry locals were small, but the path buffers and batch arrays have no
+ * reason to sit in a process-context stack frame at all. */
+struct sus_mount_scan_ctx {
+    char *buf;		/* PATH_MAX */
+    char *relbuf;	/* MH_DYNAMIC_PATH_MAX */
+    int *batch;		/* SUS_MOUNT_ID_BATCH newly allocated KSU ids */
+    int *replaced;	/* SUS_MOUNT_ID_BATCH old small ids to release */
+};
+
+static int sus_mount_scan_ns(struct mnt_namespace *ns,
+                             struct sus_mount_scan_ctx *ctx,
                              bool *more, unsigned int *seen_out)
 {
-    int batch[SUS_MOUNT_ID_BATCH];
-    char relbuf[MH_DYNAMIC_PATH_MAX];
-    /* The ids the mounts already owned, so they can be handed back to the kernel's ida once
-     * the locks are dropped.  Overwriting r->mnt_id without returning the old value leaked one
-     * id per marked mount: mnt_free_id() at teardown frees whatever the field holds THEN (the
-     * new one), so the original ida_alloc never had a matching ida_free.  Same size as the
-     * batch, because at most one old id is produced per id consumed. */
-    int replaced[SUS_MOUNT_ID_BATCH];
+    char *buf = ctx->buf;
+    char *relbuf = ctx->relbuf;
+    int *batch = ctx->batch;
+    int *replaced = ctx->replaced;
     int n_batch = 0, used = 0, n_replaced = 0;
+    int alloc_err = 0;
     SUS_MOUNT_ITER_TYPE pos;
     unsigned int seen = 0;
     int marked = 0;
@@ -2367,21 +3307,28 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
     for (i = 0; i < SUS_MOUNT_ID_BATCH; i++) {
         int id = sus_mount_ida_alloc();
 
-        if (id < 0)
+        if (id < 0) {
+            alloc_err = id;
             break;
+        }
         if (id < (int)DEFAULT_KSU_MNT_ID) {
             /* Below our floor: the resolved mnt_id_ida is not what we think it is.
              * Hand this id back and stop allocating. */
+            pr_warn("sus_mount: allocator returned id %d below %llu - refusing to mark ns %p\n",
+                    id, DEFAULT_KSU_MNT_ID, ns);
             sus_mount_ida_release(id);
+            alloc_err = -ERANGE;
             break;
         }
         batch[n_batch++] = id;
     }
     if (!n_batch) {
-        pr_warn("sus_mount: could not allocate KSU-range ids for ns %p - that namespace is left unmarked\n",
-                ns);
+        if (!alloc_err)
+            alloc_err = -ENOMEM;
+        pr_warn("sus_mount: could not allocate KSU-range ids (%d) for ns %p - that namespace is left unmarked\n",
+                alloc_err, ns);
         sus_mount_ns_walk_end();
-        return 0;
+        return alloc_err;
     }
 
     rcu_read_lock();
@@ -2409,7 +3356,7 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
         /* Learn the superblock's root mountpoint before judging the mount: later
          * bind mounts on that superblock resolve their superblock-relative root
          * through this mapping (e.g. s_dev 254:52 root / -> /data). */
-        mh_maybe_record_root(r, buf, PATH_MAX);
+        mh_maybe_record_root(r, buf, PATH_MAX, GFP_ATOMIC);
         /* Anything already carrying a KSU-range id: the idempotency guard for a re-enable (a
          * second id for the same mount would leak the first for its lifetime) AND the cover
          * for KernelSU's own mounts, which this kernel already hands such an id to - measured
@@ -2450,7 +3397,7 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
         MH_LOGI("sus_mount: marked mnt_id %d -> %d (%s, devname %s)\n",
                 r->mnt_id, new_id, shown,
                 r->mnt_devname ? r->mnt_devname : "none");
-        if (n_replaced < (int)ARRAY_SIZE(replaced))
+        if (n_replaced < SUS_MOUNT_ID_BATCH)
             replaced[n_replaced++] = r->mnt_id;
         r->mnt_id = new_id;
         /* After the id is replaced, exactly like upstream: the climb starts at a
@@ -2473,9 +3420,13 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
         sus_mount_ida_release(batch[i]);
 
     /* ... and the ids the marked mounts used to own: the kernel frees r->mnt_id at teardown,
-     * which is now the new id, so without this the original id is lost for good. */
-    for (i = 0; i < n_replaced; i++)
+     * which is now the new id, so without this the original id is lost for good.  Drop any
+     * idmap entry learned for the old id too: releasing it lets another mount take the same
+     * number, and a stale shown-id mapping would rewrite that mount's statx/fdinfo. */
+    for (i = 0; i < n_replaced; i++) {
+        sus_mount_idmap_drop(replaced[i]);
         sus_mount_ida_release(replaced[i]);
+    }
 
     if (hit_cap)
         pr_warn("sus_mount: walk of ns %p stopped after %u entries (cap %d), result may be incomplete\n",
@@ -2489,7 +3440,7 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
 
 static int sus_mount_mark_ksu_mounts(void)
 {
-    char *buf;
+    struct sus_mount_scan_ctx ctx;
     unsigned long min;
     int marked = 0;
     unsigned int pass, max_passes = SUS_MOUNT_SCAN_PASSES;
@@ -2522,9 +3473,17 @@ static int sus_mount_mark_ksu_mounts(void)
     }
     min = sus_mount_min_mnt_id();
 
-    buf = kmalloc(PATH_MAX, GFP_KERNEL);
-    if (!buf) {
-        pr_warn("sus_mount: kmalloc(PATH_MAX) failed, no KSU mount marked\n");
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.buf = kvmalloc(PATH_MAX, GFP_KERNEL);
+    ctx.relbuf = kvmalloc(MH_DYNAMIC_PATH_MAX, GFP_KERNEL);
+    ctx.batch = kvmalloc_array(SUS_MOUNT_ID_BATCH, sizeof(int), GFP_KERNEL);
+    ctx.replaced = kvmalloc_array(SUS_MOUNT_ID_BATCH, sizeof(int), GFP_KERNEL);
+    if (!ctx.buf || !ctx.relbuf || !ctx.batch || !ctx.replaced) {
+        pr_warn("sus_mount: could not allocate namespace scan buffers, no KSU mount marked\n");
+        kvfree(ctx.buf);
+        kvfree(ctx.relbuf);
+        kvfree(ctx.batch);
+        kvfree(ctx.replaced);
         return -ENOMEM;
     }
 
@@ -2547,7 +3506,7 @@ static int sus_mount_mark_ksu_mounts(void)
      * so a namespace that grows under us cannot spin here. */
     for (pass = 0; pass < max_passes; pass++) {
         unsigned int seen = 0;
-        int n = sus_mount_scan_ns(current->nsproxy->mnt_ns, buf, min, &more, &seen);
+        int n = sus_mount_scan_ns(current->nsproxy->mnt_ns, &ctx, &more, &seen);
 
         if (n < 0) {
             if (!marked)
@@ -2568,11 +3527,14 @@ static int sus_mount_mark_ksu_mounts(void)
         pr_warn("sus_mount: still more mounts to mark after %u passes of %d (%d marked); raise SUS_MOUNT_MAX_SCAN or SUS_MOUNT_ID_BATCH\n",
                 max_passes, SUS_MOUNT_ID_BATCH, marked);
 
-    kfree(buf);
+    kvfree(ctx.buf);
+    kvfree(ctx.relbuf);
+    kvfree(ctx.batch);
+    kvfree(ctx.replaced);
 
     if (marked > 0)
         MH_LOGI("sus_mount: %d KSU mount(s) marked with real ids from the kernel's own mount-id allocator (>= %llu), %d identity record(s) cached\n",
-                marked, DEFAULT_KSU_MNT_ID, READ_ONCE(n_ident));
+                marked, DEFAULT_KSU_MNT_ID, sus_mount_ident_live());
     else if (marked < 0)
         MH_LOGI("sus_mount: scan refused (%d), nothing marked - the reason is the pr_warn above\n",
                 marked);
@@ -2580,6 +3542,15 @@ static int sus_mount_mark_ksu_mounts(void)
         MH_LOGI("sus_mount: 0 KSU mounts marked (nothing under /data/adb matched in this mnt ns, hide threshold %lu)\n",
                 min);
     return marked;
+}
+
+/* Exit / failed-init cleanup for every runtime table that owns heap memory or
+ * holds mount-id allocations.  Probes must already be unregistered. */
+static void mh_clear_runtime_tables(void)
+{
+    sus_mount_idmap_clear();
+    sus_mount_ident_clear();
+    mh_root_map_clear();
 }
 
 int mount_hide_layer_init(void)
@@ -2657,17 +3628,19 @@ int mount_hide_layer_init(void)
     /* Which mounts count as ours, before anything looks at them: the built-in default
      * is KernelSU's module store.  The list is runtime configurable through the
      * hide_mounts module parameter. */
-    {
-        char staged[SUS_MOUNT_KEEP_MAX][SUS_MOUNT_KEEP_LEN] = { { 0 } };
-
-        strscpy(staged[0], mount_keep_default, SUS_MOUNT_KEEP_LEN);
-        sus_mount_keep_commit(staged, 1);
+    mutex_lock(&mh_keep_update_lock);
+    err = mh_keep_publish_default_locked();
+    mutex_unlock(&mh_keep_update_lock);
+    if (err) {
+        pr_err("mount_hide: failed to allocate the default prefix table: %d\n", err);
+        return err;
     }
 
     /* Auto-arm on load: no supercall/control node is needed for this standalone LKM. */
     err = sus_mount_register();
     if (err) {
         pr_err("mount_hide: failed to arm mount-table hooks: %d\n", err);
+        sus_mount_keep_free_all();
         return err;
     }
 
@@ -2678,6 +3651,8 @@ int mount_hide_layer_init(void)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
         sus_mount_learn_stop();
 #endif
+        mh_clear_runtime_tables();
+        sus_mount_keep_free_all();
         return err;
     }
 
@@ -2693,6 +3668,9 @@ int mount_hide_layer_init(void)
         if (rc)
             pr_warn("mount_hide: applying hide_mounts=\"%s\" from insmod failed %d - that prefix list is not in effect\n",
                     mount_keep_pending, rc);
+        kfree(mount_keep_pending);
+        mount_keep_pending = NULL;
+        mount_keep_pending_given = false;
     }
     mutex_unlock(&sus_mount_keep_param_lock);
     return 0;
@@ -2739,6 +3717,13 @@ static void sus_mount_unregister(void)
         mh_krp_forget_addr(&kr_statx_do);
         kr_statx_do_ok = false;
     }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+    if (kr_statx_fd_ok) {
+        unregister_kretprobe(&kr_statx_fd);
+        mh_krp_forget_addr(&kr_statx_fd);
+        kr_statx_fd_ok = false;
+    }
+#endif
     if (kp_sb_down_ok) {
         unregister_kprobe(&kp_sb_down);
         mh_kp_forget_addr(&kp_sb_down);
@@ -2754,6 +3739,11 @@ static void sus_mount_unregister(void)
         mh_krp_forget_addr(&kr_clone_mnt);
         kr_clone_mnt_ok = false;
     }
+    if (kr_copy_tree_ok) {
+        unregister_kretprobe(&kr_copy_tree);
+        mh_krp_forget_addr(&kr_copy_tree);
+        kr_copy_tree_ok = false;
+    }
     if (kr_newmnt_ok) {
         unregister_kretprobe(&kr_newmnt);
         mh_krp_forget_addr(&kr_newmnt);
@@ -2761,12 +3751,13 @@ static void sus_mount_unregister(void)
     }
     mount_registered = false;
     mutex_unlock(&sus_mount_ctl_lock);
+    /* Probes are gone; give back any small id still parked for a tree walk
+     * that was interrupted by the unregister. */
+    mh_clone_handoff_flush_all();
 }
 
 void mount_hide_layer_exit(void)
 {
-    unsigned long flags;
-
     sus_mount_unregister();
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
     sus_mount_learn_stop();
@@ -2777,21 +3768,11 @@ void mount_hide_layer_exit(void)
      * itself goes back to mnt_id_ida through the kernel's own mnt_free_id()
      * when the mount is finally freed - we never free it ourselves. */
 
-    /* Nothing to release: an identity record is numbers and a string, it holds no
-     * reference on the dentry or the superblock (see the note above), precisely so
-     * an unmounted module image cannot be kept alive by this table.  The records
-     * themselves stay; after exit nothing compares against them (the hide hooks are
-     * unregistered above) and a later enable re-learns them. */
-    WRITE_ONCE(n_ident, 0);
-
-    /* The id map, on the other hand, IS dropped: it is keyed by an id the kernel
-     * recycles, and for as long as the module is disabled nothing observes a
-     * recycle.  A re-enable re-learns every pair from the mounts it scans. */
-    spin_lock_irqsave(&idmap_lock, flags);
-    memset(mount_idmap, 0, sizeof(mount_idmap));
-    n_idmap = 0;
-    spin_unlock_irqrestore(&idmap_lock, flags);
-    mh_root_map_clear();
+    /* Runtime tables own heap copies (devnames, root paths, scan prefixes), so
+     * tear them down instead of leaving them loaded; after exit nothing compares
+     * against them (the hide hooks are unregistered above). */
+    mh_clear_runtime_tables();
+    sus_mount_keep_free_all();
 }
 
 static int sus_mount_register(void)
@@ -2841,19 +3822,31 @@ static int sus_mount_register(void)
     rc = sus_mount_fdinfo_arm();
     if (rc)
         pr_warn("sus_mount: the fdinfo probe could not be armed %d - /proc/<pid>/fdinfo keeps printing the real mnt_id\n", rc);
-    rc = register_kretprobe(&kr_statx);
-    if (rc) {
-        mh_krp_forget_addr(&kr_statx);
-        pr_warn("sus_mount: register_kretprobe(__arm64_sys_statx) failed %d - statx keeps returning the real stx_mnt_id\n", rc);
-    } else {
-        kr_statx_ok = true;
-    }
+    /* Primary statx landing point: do_statx covers named paths.  __arm64_sys_statx
+     * is armed only as a fallback when that fails, so a call never traverses two
+     * armed landing points; on 6.12+ do_statx_fd covers the empty-path shortcut. */
     rc = register_kretprobe(&kr_statx_do);
     if (rc) {
         mh_krp_forget_addr(&kr_statx_do);
-        pr_warn("sus_mount: register_kretprobe(do_statx) failed %d - the second statx landing point is not armed\n", rc);
+        pr_warn("sus_mount: register_kretprobe(do_statx) failed %d - trying __arm64_sys_statx as fallback\n", rc);
+        rc = register_kretprobe(&kr_statx);
+        if (rc) {
+            mh_krp_forget_addr(&kr_statx);
+            pr_warn("sus_mount: register_kretprobe(__arm64_sys_statx) fallback failed %d - statx keeps returning the real stx_mnt_id\n", rc);
+        } else {
+            kr_statx_ok = true;
+        }
     } else {
         kr_statx_do_ok = true;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+        rc = register_kretprobe(&kr_statx_fd);
+        if (rc) {
+            mh_krp_forget_addr(&kr_statx_fd);
+            pr_warn("sus_mount: register_kretprobe(do_statx_fd) failed %d - empty-path statx keeps returning the real stx_mnt_id\n", rc);
+        } else {
+            kr_statx_fd_ok = true;
+        }
+#endif
     }
     /* Optional too, but it is the ONLY thing that invalidates a record when its
      * filesystem is unmounted, and the numbers the records are keyed by do get
@@ -2877,6 +3870,18 @@ static int sus_mount_register(void)
                 rc);
     } else {
         kr_clone_ns_ok = true;
+    }
+    /* One pending small id per task, held for the duration of copy_tree() so a
+     * hidden clone's number can be given to the next visible clone instead of
+     * being returned to general allocation.  Optional: without it each clone
+     * releases its old id immediately (still correct, just racier). */
+    rc = register_kretprobe(&kr_copy_tree);
+    if (rc) {
+        mh_krp_forget_addr(&kr_copy_tree);
+        pr_warn("sus_mount: register_kretprobe(copy_tree) failed %d - a hidden clone's small id is released immediately instead of being handed to the next visible clone, so a concurrent allocation can still leave a mount-id gap\n",
+                rc);
+    } else {
+        kr_copy_tree_ok = true;
     }
     /* And the clone-time registration: a protected mount copied into a new
      * namespace (copy_tree()/clone_mnt()) keeps a stock small id otherwise,
