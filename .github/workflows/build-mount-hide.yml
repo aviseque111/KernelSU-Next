@@ -1,6 +1,9 @@
 name: Build mount_hide LKM and patched ksud
 
 on:
+  push:
+    branches:
+      - mount-hide-v1
   workflow_dispatch:
     inputs:
       manager_package:
