@@ -107,6 +107,14 @@
  *     and learns those ids (sus_mount_learn_ns() below 6.12,
  *     sus_mount_learn_ns_walk() from 6.12 on), while the mount LINES in it are
  *     hidden by identity - which is what the note above this list is about.
+ *   - the copy still owns a SMALL id even when its row is hidden, and copy_tree()
+ *     clones in DFS order, so suppressing the row leaves a numeric hole exactly
+ *     where NativeTest's mount-id predicates look (measured: /data/app/... 9006
+ *     -> /data_mirror 9008 with the hidden YouTube bind owning 9007).  The
+ *     clone_mnt() return probe below gives such a copy a KSU-range id at creation
+ *     and releases its small id before the next clone is allocated, so the next
+ *     visible mount in the same walk reuses that id and the sequence stays
+ *     consecutive.
  */
 #include <linux/module.h>
 #include <linux/kprobes.h>
@@ -314,6 +322,79 @@ static __nocfi void sus_mount_ida_release(int id)
 #else
     pfn_ida_free(sus_mount_mnt_id_ida, (unsigned int)id);
 #endif
+}
+
+/* Atomic-context variants for the clone_mnt()/attach_recursive_mnt() return
+ * probes.  A kretprobe handler runs with preemption disabled, so the GFP_KERNEL
+ * allocator used by sus_mount_ida_alloc() is not allowed there: ida_alloc_range()
+ * may allocate an xarray node and sleep.  GFP_ATOMIC keeps the id owned by the
+ * kernel's own mnt_id_ida (so the mnt_free_id() pairing stays intact) without
+ * sleeping.  The release side is the same operation; only the locking flavour
+ * differs for the >= 6.18 xarray. */
+static __nocfi int sus_mount_ida_alloc_atomic(void)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+    struct xa_limit limit = XA_LIMIT((u32)DEFAULT_KSU_MNT_ID, (u32)(INT_MAX - 1));
+    unsigned long flags;
+    u32 id = 0;
+    int ret;
+
+    xa_lock_irqsave(sus_mount_mnt_id_xa, flags);
+    ret = pfn_xa_alloc(sus_mount_mnt_id_xa, &id, NULL, limit, GFP_ATOMIC);
+    xa_unlock_irqrestore(sus_mount_mnt_id_xa, flags);
+    if (ret)
+        return ret;
+    return (int)id;
+#else
+    return pfn_ida_alloc_range(sus_mount_mnt_id_ida,
+                               (unsigned int)DEFAULT_KSU_MNT_ID,
+                               (unsigned int)(INT_MAX - 1), GFP_ATOMIC);
+#endif
+}
+
+static __nocfi void sus_mount_ida_release_atomic(int id)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+    unsigned long flags;
+
+    xa_lock_irqsave(sus_mount_mnt_id_xa, flags);
+    pfn_xa_erase(sus_mount_mnt_id_xa, (unsigned long)(unsigned int)id);
+    xa_unlock_irqrestore(sus_mount_mnt_id_xa, flags);
+#else
+    pfn_ida_free(sus_mount_mnt_id_ida, (unsigned int)id);
+#endif
+}
+
+static atomic_t n_clone_mnt_hidden = ATOMIC_INIT(0);
+static atomic_t n_clone_mnt_rehomed = ATOMIC_INIT(0);
+static atomic_t n_clone_mnt_failed = ATOMIC_INIT(0);
+
+/* Move a protected mount from the stock small-id range into the KSU range and
+ * hand the old small id straight back to mnt_id_ida.  Called at clone_mnt()
+ * return, i.e. after alloc_vfsmnt() took the small id but before copy_tree()
+ * clones the next mount in DFS order: the next visible clone therefore receives
+ * the id this hidden clone just released, and no hole is left behind.  The
+ * same operation at attach_recursive_mnt() return covers a protected mount
+ * created while the module is already loaded. */
+static void sus_mount_rehome_id(struct mount *r)
+{
+    int old_id, new_id;
+
+    if (!r || (unsigned int)r->mnt_id >= SUS_MOUNT_KSU_ID_MIN)
+        return;
+    new_id = sus_mount_ida_alloc_atomic();
+    if (new_id < (int)DEFAULT_KSU_MNT_ID) {
+        if (new_id >= 0)
+            sus_mount_ida_release_atomic(new_id);
+        if (atomic_inc_return(&n_clone_mnt_failed) == 1)
+            pr_warn("mount_hide: could not allocate a KSU-range id in probe context (%d); a hidden mount keeps its small id and can leave a mount-id gap\n",
+                    new_id);
+        return;
+    }
+    old_id = r->mnt_id;
+    r->mnt_id = new_id;
+    sus_mount_ida_release_atomic(old_id);
+    atomic_inc(&n_clone_mnt_rehomed);
 }
 
 static __nocfi int mh_security_secctx_to_secid(const char *secdata, u32 seclen, u32 *secid)
@@ -1218,6 +1299,52 @@ static struct kretprobe kr_clone_ns = {
 };
 static bool kr_clone_ns_ok;
 
+/* clone_mnt(struct mount *old, struct dentry *root, int flag) builds every
+ * copied mount, including every mount in copy_tree()'s DFS walk.  alloc_vfsmnt()
+ * inside it has already taken a fresh small id when this return probe runs.
+ * Looking at the SOURCE mount at entry is enough to know that the copy is
+ * protected too (same filesystem/root, devname or protected path), so the
+ * return handler can rehome the copy before the caller clones the next sibling.
+ * Without this, a hidden copy keeps a small id and skipping its row leaves that
+ * id missing from the visible sequence. */
+struct sus_mount_clone_mnt_state {
+    bool hide;
+};
+
+static int sus_mount_clone_mnt_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct sus_mount_clone_mnt_state *st = (struct sus_mount_clone_mnt_state *)ri->data;
+    struct mount *old = (struct mount *)regs->regs[0];
+
+    st->hide = mh_ptr_plausible(old) && sus_mount_is_ours(old);
+    if (st->hide)
+        atomic_inc(&n_clone_mnt_hidden);
+    return 0;
+}
+
+static int sus_mount_clone_mnt_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct sus_mount_clone_mnt_state *st = (struct sus_mount_clone_mnt_state *)ri->data;
+    struct mount *r = (struct mount *)regs_return_value(regs);
+
+    if (!st->hide || !mh_ptr_plausible(r))
+        return 0;
+    sus_mount_rehome_id(r);
+    return 0;
+}
+
+static struct kretprobe kr_clone_mnt = {
+    .kp.symbol_name = "clone_mnt",
+    .entry_handler = sus_mount_clone_mnt_entry,
+    .handler = sus_mount_clone_mnt_ret,
+    .data_size = sizeof(struct sus_mount_clone_mnt_state),
+    /* copy_tree() calls this once per mount in every namespace copy, and
+     * several copies can be in progress at once; a missed instance would
+     * leave that clone with its small id and reopen the gap. */
+    .maxactive = 64,
+};
+static bool kr_clone_mnt_ok;
+
 /* ---- mounts that appear AFTER the enable ----
  *
  * The scan runs once, on the current namespace: a filesystem mounted later - the ordinary
@@ -1272,6 +1399,10 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
         return 0;
     }
 
+    /* A mount created after the enable also came from alloc_vfsmnt() with a
+     * small id.  Rehome it before note_id() computes the shown ancestor id, so
+     * the fdinfo/statx map is keyed by the id the mount actually carries. */
+    sus_mount_rehome_id(r);
     sus_mount_ident_add(r);
     sus_mount_note_id(r);
     atomic_inc(&n_newmnt_recorded);
@@ -1635,6 +1766,7 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
                      "clone_defer: queued=%d dropped=%d\n"
 #endif
+                     "clone_mnt: hidden=%d rehomed=%d failed=%d (probe=%d)\n"
                      "newmount: seen=%d recorded=%d pathfail=%d (probe=%d)\n"
                      "keep: prefixes=%d rescans=%d\n"
                      "fdinfo: probes=%d entry=%d hits=%d rewrites=%d nolabel=%d\n"
@@ -1655,6 +1787,8 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      atomic_read(&n_clone_queued), atomic_read(&n_clone_dropped),
 #endif
                      (int)kr_clone_ns_ok,
+                     atomic_read(&n_clone_mnt_hidden), atomic_read(&n_clone_mnt_rehomed),
+                     atomic_read(&n_clone_mnt_failed), (int)kr_clone_mnt_ok,
                      atomic_read(&n_newmnt_seen), atomic_read(&n_newmnt_recorded),
                      atomic_read(&n_newmnt_pathfail), (int)kr_newmnt_ok,
                      n_mount_keep, atomic_read(&n_keep_rescans),
@@ -2549,6 +2683,11 @@ static void sus_mount_unregister(void)
         mh_krp_forget_addr(&kr_clone_ns);
         kr_clone_ns_ok = false;
     }
+    if (kr_clone_mnt_ok) {
+        unregister_kretprobe(&kr_clone_mnt);
+        mh_krp_forget_addr(&kr_clone_mnt);
+        kr_clone_mnt_ok = false;
+    }
     if (kr_newmnt_ok) {
         unregister_kretprobe(&kr_newmnt);
         mh_krp_forget_addr(&kr_newmnt);
@@ -2672,6 +2811,20 @@ static int sus_mount_register(void)
                 rc);
     } else {
         kr_clone_ns_ok = true;
+    }
+    /* And the clone-time registration: a protected mount copied into a new
+     * namespace (copy_tree()/clone_mnt()) keeps a stock small id otherwise,
+     * and hiding its row leaves that id missing from the visible sequence.
+     * Like clone_ns this is optional for hiding itself (identity still hides
+     * the copied mount), but without it NativeTest's mount-id gap predicates
+     * can still fire, so name the consequence. */
+    rc = register_kretprobe(&kr_clone_mnt);
+    if (rc) {
+        mh_krp_forget_addr(&kr_clone_mnt);
+        pr_warn("sus_mount: register_kretprobe(clone_mnt) failed %d - a hidden mount cloned into a namespace keeps a stock small id, so skipping its mountinfo row can leave a mount-id gap\n",
+                rc);
+    } else {
+        kr_clone_mnt_ok = true;
     }
     /* And the mount-time registration, which is what covers a filesystem mounted while
      * the module is already up (see the note above kr_newmnt).  Also optional in the
