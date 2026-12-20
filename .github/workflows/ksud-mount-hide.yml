@@ -1,0 +1,65 @@
+name: Build ksud with mount_hide LKM
+
+on:
+  workflow_call:
+
+jobs:
+  build-ksud-aarch64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r29
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v7
+
+      - name: Prepare kernel modules
+        run: |
+          set -e
+          cp aarch64-android*-mount-hide-ksu-lkm/*_kernelsu.ko ./userspace/ksud/bin/aarch64/
+          cp aarch64-android*-mount-hide-lkm/*_mount_hide.ko ./userspace/ksud/bin/aarch64/
+          ls -la ./userspace/ksud/bin/aarch64/
+
+      - name: Setup rustup
+        run: |
+          rustup update stable
+          rustup target add aarch64-linux-android
+
+      - name: Install cross
+        run: |
+          RUSTFLAGS="" cargo install cross --git https://github.com/cross-rs/cross --rev 66845c1
+
+      - name: Assemble LKM bootstrap
+        run: |
+          clang --target=aarch64-linux-gnu -c -nostdlib \
+            -o userspace/ksud/.lkm_image_bootstrap.o \
+            userspace/ksud/src/lkm_image_bootstrap.S
+
+      - name: Build ksud
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android: >
+            --sysroot=${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot
+            -I${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aarch64-linux-android
+            -I${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include
+        run: |
+          set -e
+          CROSS_NO_WARNINGS=0 cross build \
+            --target aarch64-linux-android \
+            --release \
+            --manifest-path userspace/ksud/Cargo.toml
+          ls -la userspace/ksud/target/aarch64-linux-android/release/ksud
+          sha256sum userspace/ksud/target/aarch64-linux-android/release/ksud
+
+      - name: Upload ksud artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ksud-aarch64-linux-android-mount-hide
+          path: userspace/ksud/target/aarch64-linux-android/release/ksud
+          if-no-files-found: error

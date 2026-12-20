@@ -1,0 +1,90 @@
+name: Build KernelSU LKM for mount_hide ksud
+
+on:
+  workflow_call:
+    inputs:
+      kmi:
+        description: 'KMI version'
+        required: true
+        type: string
+      ddk_release:
+        description: 'DDK release version'
+        required: false
+        default: '20260828'
+        type: string
+      manager_package:
+        description: 'manager package name'
+        required: false
+        default: ''
+        type: string
+      expected_manager_size:
+        description: 'expected manager signature size'
+        required: false
+        default: ''
+        type: string
+      expected_manager_hash:
+        description: 'expected manager signature hash'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  build-kernelsu-ko:
+    name: Build kernelsu.ko for ${{ inputs.kmi }}
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ inputs.kmi }}-${{ inputs.ddk_release }}
+      options: --privileged
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Build kernelsu.ko (aarch64)
+        env:
+          EXPECTED_MANAGER_SIZE: ${{ inputs.expected_manager_size }}
+          EXPECTED_MANAGER_HASH: ${{ inputs.expected_manager_hash }}
+          MANAGER_PACKAGE: ${{ inputs.manager_package }}
+        run: |
+          set -e
+
+          cd kernel
+          echo "=== Building kernelsu.ko for KMI: ${{ inputs.kmi }} ==="
+
+          EXTRA_ARGS=""
+          SAMSUNG_CONFIGS="CONFIG_KSU_SAMSUNG_KDP=y CONFIG_KSU_SAMSUNG_RKP=y CONFIG_KSU_SAMSUNG_DEFEX=y CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y"
+          EXTRA_ARGS="$EXTRA_ARGS $SAMSUNG_CONFIGS"
+
+          if [ -n "$MANAGER_PACKAGE" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS KSU_MANAGER_PACKAGE=$MANAGER_PACKAGE"
+          fi
+          if [ -n "$EXPECTED_MANAGER_SIZE" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS KSU_NEXT_MANAGER_SIZE=$EXPECTED_MANAGER_SIZE"
+          fi
+          if [ -n "$EXPECTED_MANAGER_HASH" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS KSU_NEXT_MANAGER_HASH=$EXPECTED_MANAGER_HASH"
+          fi
+
+          CONFIG_KSU=m CC=clang make $EXTRA_ARGS
+
+          if [ ! -f kernelsu.ko ]; then
+            echo "::error::kernelsu.ko was not generated"
+            exit 1
+          fi
+
+          OUT_DIR=/github/workspace/out/aarch64
+          mkdir -p "$OUT_DIR"
+          OUTPUT_NAME="${{ inputs.kmi }}_kernelsu.ko"
+          cp kernelsu.ko "$OUT_DIR/$OUTPUT_NAME"
+          llvm-strip -d "$OUT_DIR/$OUTPUT_NAME"
+
+          echo "Copied to: $OUT_DIR/$OUTPUT_NAME"
+          ls -la "$OUT_DIR/$OUTPUT_NAME"
+          echo "Size: $(du -h "$OUT_DIR/$OUTPUT_NAME" | cut -f1)"
+
+      - name: Upload kernelsu.ko artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: aarch64-${{ inputs.kmi }}-mount-hide-ksu-lkm
+          path: /github/workspace/out/aarch64/${{ inputs.kmi }}_kernelsu.ko
+          if-no-files-found: error

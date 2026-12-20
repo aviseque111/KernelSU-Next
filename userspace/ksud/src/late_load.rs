@@ -35,6 +35,19 @@ fn dump_process_info(label: &str) {
     );
 }
 
+fn mount_hide_already_loaded() -> bool {
+    if std::path::Path::new("/sys/module/mount_hide").exists() {
+        return true;
+    }
+    std::fs::read_to_string("/proc/modules")
+        .map(|modules| {
+            modules
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some("mount_hide"))
+        })
+        .unwrap_or(false)
+}
+
 pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Result<()> {
     // Stage the daemon while the loader still has its original credentials
     // and SELinux context. A late-loaded module can change both before the
@@ -45,14 +58,17 @@ pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Res
     dump_process_info("late-load start");
 
     // 1. Check if KernelSU is already loaded
+    let mut loaded_kmi = None;
     if ksuinit::has_kernelsu() {
         info!("KernelSU already loaded, skip loading ko");
     } else {
         // 2. Detect current KMI version
-        let kmi = kmi.map_or_else(
-            || crate::boot_patch::get_current_kmi().context("Failed to detect current KMI version"),
-            Ok,
-        )?;
+        let kmi = kmi
+            .clone()
+            .map_or_else(
+                || crate::boot_patch::get_current_kmi().context("Failed to detect current KMI version"),
+                Ok,
+            )?;
         info!("Detected KMI: {kmi}");
 
         // 3. Get kernelsu.ko from embedded assets
@@ -71,6 +87,31 @@ pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Res
         ksuinit::load_module(&ko_data, params).context("Failed to load kernelsu.ko")?;
         info!("kernelsu.ko loaded successfully!");
         dump_process_info("after load_module");
+        loaded_kmi = Some(kmi);
+    }
+
+    // Load the standalone mount-hiding LKM after kernelsu.ko in both the fresh
+    // late-load and already-loaded paths.  /sys/module/mount_hide (and the
+    // /proc/modules fallback) keeps repeated DFRoot late-load runs idempotent:
+    // init_module would return -EEXIST for an already loaded module.
+    if mount_hide_already_loaded() {
+        info!("mount_hide.ko already loaded, skip loading ko");
+    } else {
+        let kmi = match loaded_kmi {
+            Some(kmi) => kmi,
+            None => kmi.map_or_else(
+                || crate::boot_patch::get_current_kmi().context("Failed to detect current KMI version"),
+                Ok,
+            )?,
+        };
+        let mount_hide_name = format!("{kmi}_mount_hide.ko");
+        let mount_hide_data = assets::get_asset_data(&mount_hide_name)
+            .with_context(|| format!("Failed to get {mount_hide_name} from assets"))?;
+
+        info!("Loading mount_hide.ko for KMI {kmi}...");
+        ksuinit::load_module(&mount_hide_data, cstr!(""))
+            .context("Failed to load mount_hide.ko")?;
+        info!("mount_hide.ko loaded successfully!");
     }
 
     // Recover stdin/stdout/stderr after the late-load transition.
