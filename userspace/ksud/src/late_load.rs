@@ -48,6 +48,39 @@ fn mount_hide_already_loaded() -> bool {
         .unwrap_or(false)
 }
 
+/// Load the optional standalone mount-hiding LKM.  Root access, install
+/// completion, module scripts and the manager restart must still run if this
+/// LKM is absent, unsupported, or fails to load.
+fn load_mount_hide(loaded_kmi: Option<String>, kmi: Option<String>) -> Result<()> {
+    if mount_hide_already_loaded() {
+        info!("mount_hide.ko already loaded, skip loading ko");
+        return Ok(());
+    }
+    let kmi = match loaded_kmi {
+        Some(kmi) => kmi,
+        None => kmi.map_or_else(
+            || crate::boot_patch::get_current_kmi().context("Failed to detect current KMI version"),
+            Ok,
+        )?,
+    };
+    let mount_hide_name = format!("{kmi}_mount_hide.ko");
+    let mount_hide_data = assets::get_asset_data(&mount_hide_name)
+        .with_context(|| format!("Failed to get {mount_hide_name} from assets"))?;
+
+    info!("Loading mount_hide.ko for KMI {kmi}...");
+    match ksuinit::load_module(&mount_hide_data, cstr!("")) {
+        Ok(()) => {
+            info!("mount_hide.ko loaded successfully!");
+            Ok(())
+        }
+        Err(e) if mount_hide_already_loaded() => {
+            info!("mount_hide.ko is already loaded (load attempt raced with another loader): {e:#}");
+            Ok(())
+        }
+        Err(e) => Err(e).context("Failed to load mount_hide.ko"),
+    }
+}
+
 pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Result<()> {
     // Stage the daemon while the loader still has its original credentials
     // and SELinux context. A late-loaded module can change both before the
@@ -93,25 +126,11 @@ pub fn run(package_name: &String, kmi: Option<String>, allow_shell: bool) -> Res
     // Load the standalone mount-hiding LKM after kernelsu.ko in both the fresh
     // late-load and already-loaded paths.  /sys/module/mount_hide (and the
     // /proc/modules fallback) keeps repeated DFRoot late-load runs idempotent:
-    // init_module would return -EEXIST for an already loaded module.
-    if mount_hide_already_loaded() {
-        info!("mount_hide.ko already loaded, skip loading ko");
-    } else {
-        let kmi = match loaded_kmi {
-            Some(kmi) => kmi,
-            None => kmi.map_or_else(
-                || crate::boot_patch::get_current_kmi().context("Failed to detect current KMI version"),
-                Ok,
-            )?,
-        };
-        let mount_hide_name = format!("{kmi}_mount_hide.ko");
-        let mount_hide_data = assets::get_asset_data(&mount_hide_name)
-            .with_context(|| format!("Failed to get {mount_hide_name} from assets"))?;
-
-        info!("Loading mount_hide.ko for KMI {kmi}...");
-        ksuinit::load_module(&mount_hide_data, cstr!(""))
-            .context("Failed to load mount_hide.ko")?;
-        info!("mount_hide.ko loaded successfully!");
+    // init_module returns -EEXIST for an already loaded module.  This LKM is
+    // optional: failing to load it must not abort root gain or the remaining
+    // late-load setup.
+    if let Err(e) = load_mount_hide(loaded_kmi, kmi) {
+        warn!("mount_hide.ko was not loaded; continuing without mount hiding: {e:#}");
     }
 
     // Recover stdin/stdout/stderr after the late-load transition.
