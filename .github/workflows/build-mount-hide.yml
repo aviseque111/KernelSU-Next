@@ -14,12 +14,12 @@ on:
       expected_manager_size:
         description: 'expected manager signature size'
         required: false
-        default: '519'
+        default: '792'
         type: string
       expected_manager_hash:
         description: 'expected manager signature hash'
         required: false
-        default: '828dc9b3290dd6fc2a9fda098eac9009b403e354144d1148b1e532399b3d0c6a'
+        default: '5ec8b13b89d6f95508147a73553cff4f70bb20d0b5ace3f9b62a21b3323530d1'
         type: string
       ddk_release:
         description: 'DDK release version'
@@ -68,8 +68,8 @@ jobs:
       kmi: ${{ matrix.kmi }}
       ddk_release: ${{ inputs.ddk_release || '20260828' }}
       manager_package: ${{ inputs.manager_package || 'gtoxhe.oxavjy.hhgkpy' }}
-      expected_manager_size: ${{ inputs.expected_manager_size || '519' }}
-      expected_manager_hash: ${{ inputs.expected_manager_hash || '828dc9b3290dd6fc2a9fda098eac9009b403e354144d1148b1e532399b3d0c6a' }}
+      expected_manager_size: ${{ inputs.expected_manager_size || '792' }}
+      expected_manager_hash: ${{ inputs.expected_manager_hash || '5ec8b13b89d6f95508147a73553cff4f70bb20d0b5ace3f9b62a21b3323530d1' }}
 
   build-ksud-aarch64:
     needs:
