@@ -1298,7 +1298,6 @@ static void mh_root_map_drop_dev(dev_t s_dev)
     unsigned long flags;
     u32 b = mh_hash_dev(s_dev);
     int prev_idx = -1;
-    int slot1;
     int idx;
     char *free_path = NULL;
 
