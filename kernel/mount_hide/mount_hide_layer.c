@@ -87,8 +87,9 @@
  * remembered by the scan that already runs safely in the caller's namespace:
  *
  *   - superblock device + root dentry (both belong to the filesystem, so the same
- *     filesystem mounted in the zygote is matched), plus a path-shaped source
- *     string for equality;
+ *     filesystem mounted in the zygote is matched), plus a protected-prefix source
+ *     string for equality (never a generic path such as a block device shared by
+ *     stock mounts);
  *   - the hide hooks accept identity as well as a KSU-range id, and hiding an
  *     identity-matched mount learns its id into the same id -> shown-id mapping, so
  *     fdinfo/statx keep naming a mount line the caller can still see.
@@ -523,8 +524,10 @@ static int sus_mount_shown_id(struct mount *mnt)
  * stored, not the dentry pointer: a held pointer would need dget() - pinning dentry and inode
  * past the superblock's shutdown, measured: rmmod of that build dput()'d it and panicked in
  * shmem_evict_inode, "Oops: Fatal exception" - or be used unlocked after the mount is gone.
- * mnt_devname is compared only when it is a path (starts with '/'), so a recorded
- * "tmpfs"/"overlay" cannot hide every mount of that kind.
+ * mnt_devname is compared only when the recorded devname itself matches the protected
+ * prefix list: a generic path-shaped source such as "/dev/block/dm-52" is shared by /data
+ * and every stock bind on that superblock, so keeping it as a fallback key would hide all
+ * of those mounts because one APK bind was accepted.
  *
  * Only mounts the scan ACCEPTS are recorded, so this never widens into "hide anything that
  * looks similar".  A record is valid only while its filesystem is mounted, and its keys are
@@ -540,7 +543,7 @@ static bool sus_mount_path_is_ours(const char *s);
 struct sus_mount_ident {
     dev_t s_dev;
     unsigned long root_ino;	/* 0 = free slot */
-    bool devname_is_path;
+    bool devname_is_ours;
     /* strscpy() truncates a longer devname; without this flag the record could never match
      * its own live mount again (a truncated copy is always unequal), silently disabling
      * this fallback. */
@@ -572,6 +575,7 @@ static void sus_mount_ident_add(struct mount *r)
     struct dentry *root = r->mnt.mnt_root;
     unsigned long ino;
     unsigned long flags;
+    bool devname_ours;
     int i, slot = -1;
 
     if (!root || !root->d_inode)
@@ -579,6 +583,10 @@ static void sus_mount_ident_add(struct mount *r)
     ino = root->d_inode->i_ino;
     if (!ino)
         return;
+    /* Only a source that is itself a protected path may be a fallback key.  A plain
+     * block-device source (/dev/block/dm-52) is the devname of the superblock root
+     * mount and every stock bind on it, so it identifies nothing by itself. */
+    devname_ours = devname && devname[0] == '/' && sus_mount_path_is_ours(devname);
 
     spin_lock_irqsave(&ident_lock, flags);
     /* Re-check under the lock so two scans cannot both append; a re-enable finds them here. */
@@ -605,8 +613,8 @@ static void sus_mount_ident_add(struct mount *r)
         struct sus_mount_ident *e = &mount_ident[slot];
 
         e->s_dev = r->mnt.mnt_sb->s_dev;
-        e->devname_is_path = devname && devname[0] == '/';
-        if (e->devname_is_path) {
+        e->devname_is_ours = devname_ours;
+        if (e->devname_is_ours) {
             e->devname_truncated = strlen(devname) >= sizeof(e->devname);
             strscpy(e->devname, devname, sizeof(e->devname));
         } else {
@@ -615,7 +623,7 @@ static void sus_mount_ident_add(struct mount *r)
         if (mount_dbg)
             MH_LOGI("sus_mount: ident[%d] s_dev=%u root_ino=%lu devname=%s\n",
                     slot, (unsigned int)e->s_dev, ino,
-                    e->devname_is_path ? e->devname : "(not path-shaped)");
+                    e->devname_is_ours ? e->devname : "(not a protected path)");
         /* Set LAST: root_ino != 0 is what makes the record live for the readers. */
         smp_store_release(&e->root_ino, ino);
     }
@@ -638,7 +646,7 @@ static bool sus_mount_ident_match(struct mount *r)
 
         if (e_ino && e_ino == ino && e->s_dev == r->mnt.mnt_sb->s_dev)
             return true;
-        if (e->devname_is_path && devname &&
+        if (e_ino && e->devname_is_ours && devname &&
             (e->devname_truncated
                  ? !strncmp(e->devname, devname, sizeof(e->devname) - 1)
                  : !strcmp(e->devname, devname)))
