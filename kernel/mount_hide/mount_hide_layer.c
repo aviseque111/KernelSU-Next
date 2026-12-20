@@ -465,9 +465,12 @@ static void sus_mount_unregister(void);
  * id yet), (b) a mount that is NOT ours is seen carrying that id - proof of a recycle, so the
  * hide hook drops the entry right there (sus_mount_idmap_drop()), which is what keeps the table
  * fixed-size by reusing freed slots - or (c) it is refreshed by seeing one of OUR mounts again.
- * Left over is an id recycled while nobody reads a mount table at all: no reader then holds a
- * mount list to compare the rewritten number against.  A shown_id needs no expiry of its own:
- * an ancestor of its mount cannot be unmounted while the child is alive. */
+ * A refresh must UPDATE an existing entry, never skip it: a namespace's death returns its ids
+ * to the allocator immediately, so the very next cloned namespace can be handed the same id
+ * for a mount whose visible ancestor is different.  Left over is an id recycled while nobody
+ * reads a mount table at all: no reader then holds a mount list to compare the rewritten number
+ * against.  A shown_id needs no expiry of its own: an ancestor of its mount cannot be unmounted
+ * while the child is alive. */
 #define SUS_MOUNT_IDMAP_MAX 64
 
 /* sus_id == 0 marks a free slot; mnt ids are never 0. */
@@ -1024,8 +1027,6 @@ static void sus_mount_note_id(struct mount *r)
 {
     int shown;
 
-    if (sus_mount_shown_for((int)r->mnt_id))
-        return;
     shown = sus_mount_shown_id_from(r);
     if (shown > 0 && shown != (int)r->mnt_id) {
         sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
@@ -1125,8 +1126,6 @@ static void sus_mount_learn_ns(struct mnt_namespace *ns)
             continue;
         if (!sus_mount_is_ours(r))
             continue;
-        if (sus_mount_shown_for((int)r->mnt_id))
-            continue;
         shown = sus_mount_shown_id_from(r);
         if (shown > 0 && shown != (int)r->mnt_id) {
             sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
@@ -1190,8 +1189,6 @@ static int sus_mount_learn_ns_walk(struct mnt_namespace *ns)
         if (SUS_MOUNT_MNT_NOT_IN_NS(r, ns))
             continue;
         if (!sus_mount_is_ours(r))
-            continue;
-        if (sus_mount_shown_for((int)r->mnt_id))
             continue;
         shown = sus_mount_shown_id_from(r);
         if (shown > 0 && shown != (int)r->mnt_id) {
