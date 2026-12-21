@@ -1572,6 +1572,25 @@ static bool mh_mount_path_is_protected(struct mount *r,
     return true;
 }
 
+/* Protection that follows the mount object instead of only its current
+ * mountpoint: a protected source string, or a root-relative source path under
+ * a protected prefix through the learned superblock root map.  Only such a
+ * mount may seed the identity table.  Its key (s_dev, root ino) matches every
+ * mount of that filesystem root, so recording a mount hidden only by its
+ * destination path would over-match: binding /data's root onto /data/adb/x
+ * would record dm-52's root inode and hide the original /data mount too.
+ * Path-only protection is re-evaluated at the mountpoint in namespace copies. */
+static bool mh_mount_identity_intrinsic(struct mount *r,
+                                        char *pathbuf, int pathlen,
+                                        char *relbuf, int rellen)
+{
+    if (!r)
+        return false;
+    if (sus_mount_path_is_ours(r->mnt_devname))
+        return true;
+    return mh_mount_rootmap_path_is_ours(r, pathbuf, pathlen, relbuf, rellen);
+}
+
 /* A clone_mnt() result is still detached when the return probe runs, so
  * d_path() cannot name the destination it may later be attached at.  Two
  * source-independent tests can already recognise its root, however: a
@@ -2237,12 +2256,13 @@ static atomic_t n_prop_subtree = ATOMIC_INIT(0);
  * copy of its source tree, has just made reachable.  The full "is ours" test,
  * not only the mountpoint path: a clone_mnt() result can already carry a
  * KSU-range id (from the source or the result-root test) while its attach
- * destination is an unprotected path, and its identity and shown-id mapping
- * still have to be learned here. */
+ * destination is an unprotected path, and its shown-id mapping (plus identity
+ * when protection is intrinsic) still has to be learned here. */
 static bool sus_mount_adopt_attached(struct mount *r)
 {
     char buf[MH_DYNAMIC_PATH_MAX];
     char relbuf[MH_DYNAMIC_PATH_MAX];
+    bool identity_ok;
     int old_id;
 
     if (!r || !r->mnt.mnt_sb || !r->mnt.mnt_root)
@@ -2251,6 +2271,8 @@ static bool sus_mount_adopt_attached(struct mount *r)
     if (!mh_mount_is_ours_buf(r, buf, sizeof(buf),
                               relbuf, sizeof(relbuf)))
         return false;
+    identity_ok = mh_mount_identity_intrinsic(r, buf, sizeof(buf),
+                                              relbuf, sizeof(relbuf));
 
     /* A mount created after the enable also came from alloc_vfsmnt() with a
      * small id.  Rehome it before note_id() computes the shown ancestor id, so
@@ -2261,7 +2283,8 @@ static bool sus_mount_adopt_attached(struct mount *r)
         atomic_inc(&n_clone_mnt_released);
         sus_mount_ida_release_atomic(old_id);
     }
-    sus_mount_ident_add(r);
+    if (identity_ok)
+        sus_mount_ident_add(r);
     sus_mount_note_id(r);
     MH_LOGI("sus_mount: learned mount (mnt_id %d, devname %s)\n",
             r->mnt_id, r->mnt_devname ? r->mnt_devname : "none");
@@ -3547,13 +3570,16 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns,
          * on this device: exactly one, the meta-overlayfs loop mount at 2000000000.  Their
          * line is skipped by the id alone, so they need the same "id the app may see" mapping
          * or fdinfo/statx print a number mountinfo no longer lists.  Compares against the
-         * constant, not the tunable (SUS_MOUNT_KSU_ID_MIN), and records the identity as well:
-         * this namespace's mount is a different OBJECT from the same filesystem's mount in the
-         * next namespace (measured: 2000000000 here, 1111 in the zygote's). */
+         * constant, not the tunable (SUS_MOUNT_KSU_ID_MIN), and records the identity as well
+         * when protection is intrinsic: this namespace's mount is a different OBJECT from
+         * the same filesystem's mount in the next namespace (measured: 2000000000 here, 1111
+         * in the zygote's). */
         if ((unsigned int)r->mnt_id >= SUS_MOUNT_KSU_ID_MIN) {
             n_skipped_marked++;
             sus_mount_idmap_add((int)r->mnt_id, sus_mount_shown_id(r), r->mnt.mnt_sb->s_dev);
-            sus_mount_ident_add(r);
+            if (mh_mount_identity_intrinsic(r, buf, PATH_MAX, relbuf,
+                                            MH_DYNAMIC_PATH_MAX))
+                sus_mount_ident_add(r);
             continue;
         }
 
@@ -3564,7 +3590,7 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns,
                 n_devname++;
                 why = "devname";
             } else if (!mh_mount_path_is_protected(r, buf, PATH_MAX, relbuf,
-                                                   sizeof(relbuf), &why)) {
+                                                   MH_DYNAMIC_PATH_MAX, &why)) {
                 n_dpath_err++;
                 continue;
             }
@@ -3589,9 +3615,13 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns,
          * mount that now carries a KSU-range id and stops at the first ancestor
          * that does not - i.e. the id mountinfo still prints for the host. */
         sus_mount_idmap_add(new_id, sus_mount_shown_id(r), r->mnt.mnt_sb->s_dev);
-        /* And the identity, so the same filesystem mounted in another namespace
-         * (where this scan cannot reach) is recognised by the hide hooks. */
-        sus_mount_ident_add(r);
+        /* Record the identity only when protection follows the mount object,
+         * so the same filesystem mounted in another namespace (where this scan
+         * cannot reach) is recognised without over-matching a path-only bind of
+         * a shared filesystem root. */
+        if (mh_mount_identity_intrinsic(r, buf, PATH_MAX, relbuf,
+                                        MH_DYNAMIC_PATH_MAX))
+            sus_mount_ident_add(r);
         marked++;
     }
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
