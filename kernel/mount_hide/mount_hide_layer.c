@@ -393,6 +393,7 @@ static __nocfi void sus_mount_ida_release_atomic(int id)
 static void sus_mount_idmap_drop(int sus_id);
 
 static atomic_t n_clone_mnt_hidden = ATOMIC_INIT(0);
+static atomic_t n_clone_mnt_root = ATOMIC_INIT(0);
 static atomic_t n_clone_mnt_rehomed = ATOMIC_INIT(0);
 static atomic_t n_clone_mnt_failed = ATOMIC_INIT(0);
 
@@ -1495,40 +1496,20 @@ static struct kprobe kp_sb_down = {
 };
 static bool kp_sb_down_ok;
 
-/* Generic protected-mount test: devname, mountpoint path, or the source-root
- * host path (superblock root mountpoint + root-relative path).  The last rule
- * is what catches the YouTube bind without matching stock binds on the same
- * superblock.  Buffers are supplied by the caller so this stays usable from a
- * kretprobe return handler without a PATH_MAX stack frame. */
-static bool mh_mount_is_protected(struct mount *r,
-                                  char *pathbuf, int pathlen,
-                                  char *relbuf, int rellen,
-                                  char **why)
+/* The source-root rule alone: combine the learned superblock root mountpoint
+ * with @r's root dentry relative to that superblock, and test the anchored
+ * prefix list.  Shared by show-time protection and the detached clone check
+ * (clone_mnt() returns before a destination mountpoint exists). */
+static bool mh_mount_rootmap_path_is_ours(struct mount *r,
+                                          char *pathbuf, int pathlen,
+                                          char *relbuf, int rellen)
 {
-    struct path p;
     char rootmap[MH_ROOT_PATH_MAX];
-    char *dp, *rootrel;
+    char *rootrel;
     size_t rootlen, rellen2;
 
-    if (!r || !pathbuf || pathlen <= 0)
-        return false;
-    if (sus_mount_path_is_ours(r->mnt_devname)) {
-        if (why)
-            *why = "devname";
-        return true;
-    }
-    if (pfn_d_path) {
-        p.mnt = &r->mnt;
-        p.dentry = r->mnt.mnt_root;
-        dp = sus_mount_d_path(&p, pathbuf, pathlen);
-        if (!IS_ERR_OR_NULL(dp) && sus_mount_path_is_ours(dp)) {
-            if (why)
-                *why = dp;
-            return true;
-        }
-    }
-    if (!pfn_dentry_path_raw || !relbuf || rellen <= 0 ||
-        !r->mnt.mnt_sb || !r->mnt.mnt_root)
+    if (!r || !pathbuf || pathlen <= 0 || !relbuf || rellen <= 0 ||
+        !pfn_dentry_path_raw || !r->mnt.mnt_sb || !r->mnt.mnt_root)
         return false;
     if (!mh_root_map_lookup(r->mnt.mnt_sb->s_dev, rootmap, sizeof(rootmap)))
         return false;
@@ -1551,12 +1532,81 @@ static bool mh_mount_is_protected(struct mount *r,
         memcpy(pathbuf, rootmap, rootlen);
         memcpy(pathbuf + rootlen, rootrel, rellen2 + 1);
     }
-    if (sus_mount_path_is_ours(pathbuf)) {
-        if (why)
-            *why = pathbuf;
+    return sus_mount_path_is_ours(pathbuf);
+}
+
+static bool mh_mount_dpath_is_protected(struct mount *r,
+                                        char *pathbuf, int pathlen,
+                                        char **why)
+{
+    struct path p;
+    char *dp;
+
+    if (!r || !r->mnt.mnt_root || !pathbuf || pathlen <= 0)
+        return false;
+    if (!pfn_d_path)
+        return false;
+    p.mnt = &r->mnt;
+    p.dentry = r->mnt.mnt_root;
+    dp = sus_mount_d_path(&p, pathbuf, pathlen);
+    if (IS_ERR_OR_NULL(dp) || !sus_mount_path_is_ours(dp))
+        return false;
+    if (why)
+        *why = dp;
+    return true;
+}
+
+static bool mh_mount_path_is_protected(struct mount *r,
+                                       char *pathbuf, int pathlen,
+                                       char *relbuf, int rellen,
+                                       char **why)
+{
+    if (!r || !pathbuf || pathlen <= 0)
+        return false;
+    if (mh_mount_dpath_is_protected(r, pathbuf, pathlen, why))
         return true;
-    }
-    return false;
+    if (!mh_mount_rootmap_path_is_ours(r, pathbuf, pathlen, relbuf, rellen))
+        return false;
+    if (why)
+        *why = pathbuf;
+    return true;
+}
+
+/* A clone_mnt() result is still detached when the return probe runs, so
+ * d_path() cannot name the destination it may later be attached at.  Two
+ * source-independent tests can already recognise its root, however: a
+ * previously learned identity record (s_dev + root ino) and the source-root
+ * map (s_dev root mountpoint + root-relative dentry path).  The devname is
+ * copied verbatim from @old, and the caller only reaches this test when
+ * sus_mount_is_ours(old) was false, so re-testing it would only repeat work. */
+static bool mh_mount_result_root_is_ours(struct mount *r,
+                                         char *pathbuf, int pathlen,
+                                         char *relbuf, int rellen)
+{
+    if (!r || !r->mnt.mnt_sb || !r->mnt.mnt_root)
+        return false;
+    if (sus_mount_ident_match(r))
+        return true;
+    return mh_mount_rootmap_path_is_ours(r, pathbuf, pathlen, relbuf, rellen);
+}
+
+/* Shared by sus_mount_is_ours() and the attach/propagation adoption paths; the
+ * caller supplies the scratch buffers so adoption can reuse them across
+ * mh_maybe_record_root() and this test. */
+static bool mh_mount_is_ours_buf(struct mount *r,
+                                 char *pathbuf, int pathlen,
+                                 char *relbuf, int rellen)
+{
+    if ((unsigned int)r->mnt_id >= SUS_MOUNT_KSU_ID_MIN)
+        return true;
+    if (sus_mount_path_is_ours(r->mnt_devname))
+        return true;
+    if (sus_mount_ident_match(r))
+        return true;
+    /* A protected bind mount in a namespace the load-time scan never saw
+     * (e.g. a module's bind inside an app/zygote namespace) is still caught
+     * dynamically through the source-root host mapping. */
+    return mh_mount_path_is_protected(r, pathbuf, pathlen, relbuf, rellen, NULL);
 }
 
 /* Is this mount one of KernelSU's?  Two tests, cheapest first:
@@ -1568,17 +1618,8 @@ static bool sus_mount_is_ours(struct mount *r)
     char pathbuf[MH_DYNAMIC_PATH_MAX];
     char relbuf[MH_DYNAMIC_PATH_MAX];
 
-    if ((unsigned int)r->mnt_id >= SUS_MOUNT_KSU_ID_MIN)
-        return true;
-    if (sus_mount_path_is_ours(r->mnt_devname))
-        return true;
-    if (sus_mount_ident_match(r))
-        return true;
-    /* A protected bind mount in a namespace the load-time scan never saw
-     * (e.g. a module's bind inside an app/zygote namespace) is still caught
-     * dynamically through the source-root host mapping. */
-    return mh_mount_is_protected(r, pathbuf, sizeof(pathbuf),
-                                 relbuf, sizeof(relbuf), NULL);
+    return mh_mount_is_ours_buf(r, pathbuf, sizeof(pathbuf),
+                                relbuf, sizeof(relbuf));
 }
 
 /* The id the caller is allowed to see for a mount we hide: the first ancestor
@@ -2022,13 +2063,20 @@ static bool kr_copy_tree_ok;
 /* clone_mnt(struct mount *old, struct dentry *root, int flag) builds every
  * copied mount, including every mount in copy_tree()'s DFS walk.  alloc_vfsmnt()
  * inside it has already taken a fresh small id when this return probe runs.
- * Looking at the SOURCE mount at entry is enough to know that the copy is
- * protected too (same filesystem/root, devname or protected path), so the
- * return handler can rehome the copy before the caller clones the next sibling.
- * Without this, a hidden copy keeps a small id and skipping its row leaves that
- * id missing from the visible sequence. */
+ * Looking at the SOURCE mount at entry covers copies of hidden mounts whose
+ * clone root is a subdirectory (the source-root map or identity may not
+ * resolve the subdirectory on its own).  A clone of an unprotected source can
+ * still land on a protected root dentry - a simple bind or open_tree() from
+ * /data at a path under /data/adb, for example - so when the root dentry
+ * CHANGED the return handler also tests the RESULT root through the identity
+ * table and the source-root map.  A copy that keeps the source root dentry
+ * has exactly the identity/root-map keys sus_mount_is_ours(old) just failed;
+ * its destination protection is handled when attach_recursive_mnt() returns.
+ * Without both checks, a hidden copy keeps a small id and skipping its row
+ * leaves that id missing from the visible sequence. */
 struct sus_mount_clone_mnt_state {
     bool hide;
+    bool root_changed;
     struct mh_clone_task_state *slot;
 };
 
@@ -2036,7 +2084,10 @@ static int sus_mount_clone_mnt_entry(struct kretprobe_instance *ri, struct pt_re
 {
     struct sus_mount_clone_mnt_state *st = (struct sus_mount_clone_mnt_state *)ri->data;
     struct mount *old = (struct mount *)regs->regs[0];
+    struct dentry *root = (struct dentry *)regs->regs[1];
 
+    st->root_changed = mh_ptr_plausible(old) &&
+                       (void *)root != (void *)old->mnt.mnt_root;
     st->hide = mh_ptr_plausible(old) && sus_mount_is_ours(old);
     if (st->hide)
         atomic_inc(&n_clone_mnt_hidden);
@@ -2058,11 +2109,24 @@ static int sus_mount_clone_mnt_ret(struct kretprobe_instance *ri, struct pt_regs
     struct mh_clone_task_state *slot = st->slot;
     unsigned long flags;
     int old_id, release_id = 0;
+    bool hide = st->hide;
 
     if (!mh_ptr_plausible(r))
         return 0;
 
-    if (st->hide) {
+    if (!hide && st->root_changed) {
+        char pathbuf[MH_DYNAMIC_PATH_MAX];
+        char relbuf[MH_DYNAMIC_PATH_MAX];
+
+        if (mh_mount_result_root_is_ours(r, pathbuf, sizeof(pathbuf),
+                                         relbuf, sizeof(relbuf))) {
+            hide = true;
+            atomic_inc(&n_clone_mnt_root);
+            atomic_inc(&n_clone_mnt_hidden);
+        }
+    }
+
+    if (hide) {
         old_id = sus_mount_rehome_id(r);
         if (old_id <= 0)
             return 0;	/* already in range, or allocation failed: untouched */
@@ -2161,11 +2225,68 @@ static bool kr_clone_mnt_ok;
  * shown id is learned at the RETURN (mnt_parent/mnt_mountpoint exist then), and the
  * acceptance rule is the scan's, so this cannot widen what is hidden - a bind of an already
  * recorded filesystem needs no record at all. */
-#define SUS_MOUNT_NEWMNT_PATH_MAX 256
-
 static atomic_t n_newmnt_seen = ATOMIC_INIT(0);
 static atomic_t n_newmnt_recorded = ATOMIC_INIT(0);
 static atomic_t n_newmnt_pathfail = ATOMIC_INIT(0);
+static atomic_t n_newmnt_subtree = ATOMIC_INIT(0);
+static atomic_t n_prop_trees = ATOMIC_INIT(0);
+static atomic_t n_prop_adopted = ATOMIC_INIT(0);
+static atomic_t n_prop_subtree = ATOMIC_INIT(0);
+
+/* Record and rehome one mount that attach_recursive_mnt(), or a propagated
+ * copy of its source tree, has just made reachable.  The full "is ours" test,
+ * not only the mountpoint path: a clone_mnt() result can already carry a
+ * KSU-range id (from the source or the result-root test) while its attach
+ * destination is an unprotected path, and its identity and shown-id mapping
+ * still have to be learned here. */
+static bool sus_mount_adopt_attached(struct mount *r)
+{
+    char buf[MH_DYNAMIC_PATH_MAX];
+    char relbuf[MH_DYNAMIC_PATH_MAX];
+    int old_id;
+
+    if (!r || !r->mnt.mnt_sb || !r->mnt.mnt_root)
+        return false;
+    mh_maybe_record_root(r, buf, sizeof(buf), GFP_ATOMIC);
+    if (!mh_mount_is_ours_buf(r, buf, sizeof(buf),
+                              relbuf, sizeof(relbuf)))
+        return false;
+
+    /* A mount created after the enable also came from alloc_vfsmnt() with a
+     * small id.  Rehome it before note_id() computes the shown ancestor id, so
+     * the fdinfo/statx map is keyed by the id the mount actually carries.
+     * This handler is outside copy_tree(), so the old id is released here. */
+    old_id = sus_mount_rehome_id(r);
+    if (old_id > 0) {
+        atomic_inc(&n_clone_mnt_released);
+        sus_mount_ida_release_atomic(old_id);
+    }
+    sus_mount_ident_add(r);
+    sus_mount_note_id(r);
+    MH_LOGI("sus_mount: learned mount (mnt_id %d, devname %s)\n",
+            r->mnt_id, r->mnt_devname ? r->mnt_devname : "none");
+    return true;
+}
+
+/* kernel fs/namespace.c next_mnt(), for walking the just-attached subtree
+ * without leaving it.  Callers hold namespace_sem across the attach and this
+ * return probe, so the child lists cannot change underneath the walk. */
+static struct mount *mh_next_mnt(struct mount *p, struct mount *root)
+{
+    struct list_head *next = p->mnt_mounts.next;
+
+    if (next == &p->mnt_mounts) {
+        while (1) {
+            if (p == root)
+                return NULL;
+            next = p->mnt_child.next;
+            if (next != &p->mnt_parent->mnt_mounts)
+                break;
+            p = p->mnt_parent;
+        }
+    }
+    return list_entry(next, struct mount, mnt_child);
+}
 
 struct sus_mount_newmnt_state {
     struct mount *m;
@@ -2183,10 +2304,6 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
 {
     struct sus_mount_newmnt_state *st = (struct sus_mount_newmnt_state *)ri->data;
     struct mount *r = st->m;
-    char buf[SUS_MOUNT_NEWMNT_PATH_MAX];
-    char relbuf[SUS_MOUNT_NEWMNT_PATH_MAX];
-    char *why = NULL;
-    int old_id;
 
     if (!mh_ptr_plausible(r) || (long)regs_return_value(regs) != 0)
         return 0;			/* the attach failed: nothing was mounted */
@@ -2195,26 +2312,29 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
      * mountpoint path to test and no parent chain for the shown id. */
     if (!r->mnt_parent || r->mnt_parent == r)
         return 0;
-    mh_maybe_record_root(r, buf, sizeof(buf), GFP_ATOMIC);
-    if (!mh_mount_is_protected(r, buf, sizeof(buf), relbuf, sizeof(relbuf), &why)) {
+    if (sus_mount_adopt_attached(r))
+        atomic_inc(&n_newmnt_recorded);
+    else
         atomic_inc(&n_newmnt_pathfail);
-        return 0;
-    }
+    /* A recursive bind/move can hide a whole copied subtree under the new
+     * mountpoint even though its source mounts were unprotected (for example
+     * rbind /data onto /data/adb/x).  Each child was cloned with a small id
+     * and clone_mnt() could only see its detached root, not this destination;
+     * once the top is ours every descendant that is ours (by path under it, or
+     * intrinsically) needs the same adoption.  Descendants also matter when
+     * the top itself is not ours (an unprotected source tree can contain a
+     * mount under a protected path or one clone_mnt() already rehomed), so the
+     * walk is not conditional on the top's own verdict.  Clones already
+     * rehomed by clone_mnt() still need their identity and shown-id mapping
+     * learned here, which is why the walk is also not limited to path-hidden
+     * destinations. */
+    if (!list_empty(&r->mnt_mounts)) {
+        struct mount *p;
 
-    /* A mount created after the enable also came from alloc_vfsmnt() with a
-     * small id.  Rehome it before note_id() computes the shown ancestor id, so
-     * the fdinfo/statx map is keyed by the id the mount actually carries.
-     * This handler is outside copy_tree(), so the old id is released here. */
-    old_id = sus_mount_rehome_id(r);
-    if (old_id > 0) {
-        atomic_inc(&n_clone_mnt_released);
-        sus_mount_ida_release_atomic(old_id);
+        for (p = mh_next_mnt(r, r); p; p = mh_next_mnt(p, r))
+            if (sus_mount_adopt_attached(p))
+                atomic_inc(&n_newmnt_subtree);
     }
-    sus_mount_ident_add(r);
-    sus_mount_note_id(r);
-    atomic_inc(&n_newmnt_recorded);
-    MH_LOGI("sus_mount: learned mount at %s (mnt_id %d, devname %s)\n",
-            why ? why : "(path)", r->mnt_id, r->mnt_devname ? r->mnt_devname : "none");
     return 0;
 }
 
@@ -2226,6 +2346,67 @@ static struct kretprobe kr_newmnt = {
     .maxactive = 16,
 };
 static bool kr_newmnt_ok;
+
+/* When the destination is shared, attach_recursive_mnt() clones the source
+ * tree under every peer and slave destination through propagate_mnt().  Those
+ * copies are not children of source_mnt, so the attach return probe cannot see
+ * them; they are still detached at clone_mnt() time, so the clone probe could
+ * not test their destination path either.  propagate_mnt() returns zero only
+ * when attach_recursive_mnt() will commit every tree_list entry (there is no
+ * failing operation between its return and commit_tree()), and its callers
+ * hold namespace_sem.  At its return each tree_list child already has its
+ * destination parent/mountpoint set, so the path test sees the mount's path in
+ * that namespace, and the same adoption walk can run before commit. */
+struct sus_mount_propagate_state {
+    struct hlist_head *tree_list;
+};
+
+static int sus_mount_propagate_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct sus_mount_propagate_state *st =
+        (struct sus_mount_propagate_state *)ri->data;
+
+    st->tree_list = (struct hlist_head *)regs->regs[3];
+    return 0;
+}
+
+static int sus_mount_propagate_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct sus_mount_propagate_state *st =
+        (struct sus_mount_propagate_state *)ri->data;
+    struct hlist_head *head = st->tree_list;
+    struct mount *child;
+
+    if ((long)regs_return_value(regs) != 0)
+        return 0;
+    if (!mh_ptr_plausible(head))
+        return 0;
+    hlist_for_each_entry(child, head, mnt_hash) {
+        struct mount *p;
+
+        if (!mh_ptr_plausible(child) || !child->mnt_parent ||
+            child->mnt_parent == child)
+            continue;
+        atomic_inc(&n_prop_trees);
+        if (sus_mount_adopt_attached(child))
+            atomic_inc(&n_prop_adopted);
+        if (!list_empty(&child->mnt_mounts)) {
+            for (p = mh_next_mnt(child, child); p; p = mh_next_mnt(p, child))
+                if (sus_mount_adopt_attached(p))
+                    atomic_inc(&n_prop_subtree);
+        }
+    }
+    return 0;
+}
+
+static struct kretprobe kr_propagate = {
+    .kp.symbol_name = "propagate_mnt",
+    .entry_handler = sus_mount_propagate_entry,
+    .handler = sus_mount_propagate_ret,
+    .data_size = sizeof(struct sus_mount_propagate_state),
+    .maxactive = 16,
+};
+static bool kr_propagate_ok;
 
 /* ---- /proc/<pid>/fdinfo/N ----
  *
@@ -2570,9 +2751,10 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
                      "clone_defer: queued=%d dropped=%d\n"
 #endif
-                     "clone_mnt: hidden=%d rehomed=%d failed=%d released=%d (probe=%d)\n"
+                     "clone_mnt: hidden=%d rehomed=%d failed=%d released=%d root_hit=%d (probe=%d)\n"
                      "clone_handoff: trees=%d full=%d holds=%d swaps=%d released=%d flushed=%d (probe=%d)\n"
-                     "newmount: seen=%d recorded=%d pathfail=%d (probe=%d)\n"
+                     "newmount: seen=%d recorded=%d pathfail=%d subtree=%d (probe=%d)\n"
+                     "propagate: trees=%d adopted=%d subtree=%d (probe=%d)\n"
                      "keep: prefixes=%d/%d rescans=%d\n"
                      "fdinfo: probes=%d entry=%d hits=%d rewrites=%d nolabel=%d\n"
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -2599,19 +2781,22 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      atomic_read(&n_root_lookup_hits),
                      atomic_read(&n_sb_down), (int)kp_sb_down_ok,
                      atomic_read(&n_clone_walks), atomic_read(&n_clone_learned),
+                     (int)kr_clone_ns_ok,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
                      atomic_read(&n_clone_queued), atomic_read(&n_clone_dropped),
 #endif
-                     (int)kr_clone_ns_ok,
                      atomic_read(&n_clone_mnt_hidden), atomic_read(&n_clone_mnt_rehomed),
                      atomic_read(&n_clone_mnt_failed), atomic_read(&n_clone_mnt_released),
-                     (int)kr_clone_mnt_ok,
+                     atomic_read(&n_clone_mnt_root), (int)kr_clone_mnt_ok,
                      atomic_read(&n_handoff_trees), atomic_read(&n_handoff_full),
                      atomic_read(&n_handoff_holds), atomic_read(&n_handoff_swaps),
                      atomic_read(&n_handoff_released), atomic_read(&n_handoff_flushed),
                      (int)kr_copy_tree_ok,
                      atomic_read(&n_newmnt_seen), atomic_read(&n_newmnt_recorded),
-                     atomic_read(&n_newmnt_pathfail), (int)kr_newmnt_ok,
+                     atomic_read(&n_newmnt_pathfail), atomic_read(&n_newmnt_subtree),
+                     (int)kr_newmnt_ok,
+                     atomic_read(&n_prop_trees), atomic_read(&n_prop_adopted),
+                     atomic_read(&n_prop_subtree), (int)kr_propagate_ok,
                      sus_mount_keep_count(), SUS_MOUNT_KEEP_MAX,
                      atomic_read(&n_keep_rescans),
                      n_fdinfo_probes,
@@ -3375,10 +3560,11 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns,
         {
             char *why = NULL;
 
-            if (sus_mount_path_is_ours(r->mnt_devname))
+            if (sus_mount_path_is_ours(r->mnt_devname)) {
                 n_devname++;
-            if (!mh_mount_is_protected(r, buf, PATH_MAX, relbuf,
-                                       sizeof(relbuf), &why)) {
+                why = "devname";
+            } else if (!mh_mount_path_is_protected(r, buf, PATH_MAX, relbuf,
+                                                   sizeof(relbuf), &why)) {
                 n_dpath_err++;
                 continue;
             }
@@ -3748,6 +3934,11 @@ static void sus_mount_unregister(void)
         mh_krp_forget_addr(&kr_newmnt);
         kr_newmnt_ok = false;
     }
+    if (kr_propagate_ok) {
+        unregister_kretprobe(&kr_propagate);
+        mh_krp_forget_addr(&kr_propagate);
+        kr_propagate_ok = false;
+    }
     mount_registered = false;
     mutex_unlock(&sus_mount_ctl_lock);
     /* Probes are gone; give back any small id still parked for a tree walk
@@ -3907,6 +4098,20 @@ static int sus_mount_register(void)
                 rc);
     } else {
         kr_newmnt_ok = true;
+    }
+    /* Propagated copies are created while the source tree is still detached and
+     * attached under peer/slave destinations outside source_mnt's subtree, so
+     * neither clone_mnt() nor the attach return walk can adopt them if their
+     * destination path alone hides them.  Optional for the same reason as the
+     * clone probe: hiding still happens through the show-time path test, but
+     * their stock small ids can leave gaps in those namespaces. */
+    rc = register_kretprobe(&kr_propagate);
+    if (rc) {
+        mh_krp_forget_addr(&kr_propagate);
+        pr_warn("sus_mount: register_kretprobe(propagate_mnt) failed %d - propagated copies hidden only by their destination path keep a stock small id and can leave a mount-id gap in peer/slave namespaces\n",
+                rc);
+    } else {
+        kr_propagate_ok = true;
     }
     mount_registered = true;
     mutex_unlock(&sus_mount_ctl_lock);
