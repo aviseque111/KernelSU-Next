@@ -660,7 +660,10 @@ static void idmap_unlink_locked(struct sus_mount_idmap_entry *e, int prev_idx, u
     atomic_dec(&n_idmap_live);
 }
 
-static void sus_mount_idmap_add(int sus_id, int shown_id, dev_t s_dev)
+/* Returns true when the table changed (entry inserted or updated); repeats of
+ * an exact pair and overflow failures return false so adoption can avoid
+ * counting or logging a no-op. */
+static bool sus_mount_idmap_add(int sus_id, int shown_id, dev_t s_dev)
 {
     unsigned long flags;
     u32 b;
@@ -669,12 +672,12 @@ static void sus_mount_idmap_add(int sus_id, int shown_id, dev_t s_dev)
     bool warn_full = false;
 
     if (sus_id <= 0 || shown_id <= 0)
-        return;
+        return false;
     /* Repeated show_pre calls on the same hidden mount repeat the same pair;
      * do not touch the writer lock when the entry is already exact. */
     if (sus_mount_idmap_lookup(sus_id, &shown, &dev) &&
         shown == shown_id && dev == s_dev)
-        return;
+        return false;
 
     b = mh_hash_id(sus_id);
     spin_lock_irqsave(&idmap_lock, flags);
@@ -685,14 +688,14 @@ static void sus_mount_idmap_add(int sus_id, int shown_id, dev_t s_dev)
         if (e) {
             if (e->shown_id == shown_id && e->s_dev == s_dev) {
                 spin_unlock_irqrestore(&idmap_lock, flags);
-                return;
+                return false;
             }
             write_seqcount_begin(&idmap_seq);
             WRITE_ONCE(e->shown_id, shown_id);
             WRITE_ONCE(e->s_dev, s_dev);
             write_seqcount_end(&idmap_seq);
             spin_unlock_irqrestore(&idmap_lock, flags);
-            return;
+            return true;
         }
     }
     {
@@ -707,7 +710,7 @@ static void sus_mount_idmap_add(int sus_id, int shown_id, dev_t s_dev)
             if (warn_full)
                 pr_warn("sus_mount: id map full at %d entries - further marked mounts keep their KSU-range id in statx(STATX_MNT_ID) and fdinfo; raise SUS_MOUNT_IDMAP_MAX\n",
                         SUS_MOUNT_IDMAP_MAX);
-            return;
+            return false;
         }
         {
             struct sus_mount_idmap_entry *e = &mount_idmap[slot];
@@ -724,6 +727,7 @@ static void sus_mount_idmap_add(int sus_id, int shown_id, dev_t s_dev)
         }
     }
     spin_unlock_irqrestore(&idmap_lock, flags);
+    return true;
 }
 
 /* Every entry whose mount lived on @s_dev is worthless now: that superblock is
@@ -986,8 +990,10 @@ static void ident_unlink_slot_locked(int idx)
 
 /* Process or probe context.  Takes no reference on anything (see the note
  * above): the record is numbers and a bounded heap string, so a record whose
- * mount is long gone costs nothing and cannot keep a filesystem alive. */
-static void sus_mount_ident_add(struct mount *r)
+ * mount is long gone costs nothing and cannot keep a filesystem alive.
+ * Returns true only when a new record was inserted; an existing key is a
+ * no-op (the repeated adopt/scan path must not allocate or count it). */
+static bool sus_mount_ident_add(struct mount *r)
 {
     const char *devname = r->mnt_devname;
     struct dentry *root = r->mnt.mnt_root;
@@ -997,6 +1003,7 @@ static void sus_mount_ident_add(struct mount *r)
     bool devname_ours;
     bool name_fail = false;
     bool full = false;
+    bool added = false;
     char *namecopy = NULL;
     u8 name_len = 0;
     u8 name_flags = 0;
@@ -1004,11 +1011,34 @@ static void sus_mount_ident_add(struct mount *r)
     int slot1, i = -1;
 
     if (!root || !root->d_inode)
-        return;
+        return false;
     ino = root->d_inode->i_ino;
     if (!ino)
-        return;
+        return false;
     s_dev = r->mnt.mnt_sb->s_dev;
+    kb = mh_hash_dev_ino(s_dev, ino);
+
+    /* Check the key bucket under the lock before allocating a devname copy:
+     * repeated adoption of the same mount must be a no-op.  The lookup is
+     * repeated after allocation so concurrent recorders cannot both insert. */
+    if (test_bit((int)kb, ident_key_occ)) {
+        spin_lock_irqsave(&ident_lock, flags);
+        for (slot1 = ident_key_head[kb]; slot1; ) {
+            int idx = slot1 - 1;
+            struct sus_mount_ident *e;
+
+            if (idx < 0 || idx >= SUS_MOUNT_IDENT_MAX)
+                break;
+            e = &mount_ident[idx];
+            if (e->root_ino == ino && e->s_dev == s_dev) {
+                spin_unlock_irqrestore(&ident_lock, flags);
+                return false;
+            }
+            slot1 = e->next_key;
+        }
+        spin_unlock_irqrestore(&ident_lock, flags);
+    }
+
     /* Only a source that is itself a protected path may be a fallback key.  A plain
      * block-device source (/dev/block/dm-52) is the devname of the superblock root
      * mount and every stock bind on it, so it identifies nothing by itself. */
@@ -1037,7 +1067,6 @@ static void sus_mount_ident_add(struct mount *r)
             name_fail = true;
         }
     }
-    kb = mh_hash_dev_ino(s_dev, ino);
 
     spin_lock_irqsave(&ident_lock, flags);
     /* Re-check the key bucket under the lock so two scans cannot both add the
@@ -1084,6 +1113,7 @@ static void sus_mount_ident_add(struct mount *r)
             namecopy = NULL;
         }
         atomic_inc(&n_ident_live_count);
+        added = true;
         if (mount_dbg)
             MH_LOGI("sus_mount: ident[%d] s_dev=%u root_ino=%lu devname=%s\n",
                     i, (unsigned int)e->s_dev, ino,
@@ -1103,6 +1133,7 @@ out:
                     SUS_MOUNT_IDENT_MAX,
                     devname ? devname : "(no devname)");
     }
+    return added;
 }
 
 /* Interrupt-context safe (kprobe pre_handler): lockless occupancy bit test
@@ -1645,12 +1676,14 @@ static bool sus_mount_is_ours(struct mount *r)
  * that is not ours.  Starts at the PARENT when the mount itself is not in the id
  * range, because an identity-recognised mount keeps a normal id and would
  * otherwise report its own (hidden) number. */
-static int sus_mount_shown_id_from(struct mount *mnt)
+static int sus_mount_shown_id_from(struct mount *mnt,
+                                   char *pathbuf, int pathlen,
+                                   char *relbuf, int rellen)
 {
     if (mnt && (unsigned int)mnt->mnt_id < SUS_MOUNT_KSU_ID_MIN)
         mnt = mnt->mnt_parent;
     while (mnt && mnt->mnt_parent && mnt != mnt->mnt_parent &&
-           sus_mount_is_ours(mnt))
+           mh_mount_is_ours_buf(mnt, pathbuf, pathlen, relbuf, rellen))
         mnt = mnt->mnt_parent;
     return mnt ? (int)mnt->mnt_id : 0;
 }
@@ -1659,16 +1692,21 @@ static int sus_mount_shown_id_from(struct mount *mnt)
  * fdinfo/statx faces rewrite the very same id the app would otherwise see.  The
  * hide hooks are the only place that has a mount pointer in an app's namespace,
  * so learning here is what keeps "the line is gone" and "the number in fdinfo
- * names a line that exists" consistent for namespaces the scan never saw. */
-static void sus_mount_note_id(struct mount *r)
+ * names a line that exists" consistent for namespaces the scan never saw.
+ * Returns true only when the id map gained or changed an entry. */
+static bool sus_mount_note_id(struct mount *r,
+                              char *pathbuf, int pathlen,
+                              char *relbuf, int rellen)
 {
     int shown;
 
-    shown = sus_mount_shown_id_from(r);
-    if (shown > 0 && shown != (int)r->mnt_id) {
-        sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
+    shown = sus_mount_shown_id_from(r, pathbuf, pathlen, relbuf, rellen);
+    if (shown > 0 && shown != (int)r->mnt_id &&
+        sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev)) {
         atomic_inc(&n_ident_learned);
+        return true;
     }
+    return false;
 }
 
 /* ---- namespaces created AFTER the enable ----
@@ -1750,6 +1788,8 @@ static void sus_mount_ns_walk_end(void)
 
 static void sus_mount_learn_ns(struct mnt_namespace *ns)
 {
+    char pathbuf[MH_DYNAMIC_PATH_MAX];
+    char relbuf[MH_DYNAMIC_PATH_MAX];
     SUS_MOUNT_ITER_TYPE pos;
     struct mount *r;
     int learned = 0;
@@ -1761,13 +1801,15 @@ static void sus_mount_learn_ns(struct mnt_namespace *ns)
         r = SUS_MOUNT_ITER_MOUNT(pos);
         if (SUS_MOUNT_MNT_NOT_IN_NS(r, ns))
             continue;
-        if (!sus_mount_is_ours(r))
+        if (!mh_mount_is_ours_buf(r, pathbuf, sizeof(pathbuf),
+                                  relbuf, sizeof(relbuf)))
             continue;
-        shown = sus_mount_shown_id_from(r);
-        if (shown > 0 && shown != (int)r->mnt_id) {
-            sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
+        shown = sus_mount_shown_id_from(r, pathbuf, sizeof(pathbuf),
+                                        relbuf, sizeof(relbuf));
+        if (shown > 0 && shown != (int)r->mnt_id &&
+            sus_mount_idmap_add((int)r->mnt_id, shown,
+                                r->mnt.mnt_sb->s_dev))
             learned++;
-        }
     }
     spin_unlock(&ns->ns_lock);
     atomic_inc(&n_clone_walks);
@@ -1808,6 +1850,8 @@ static struct mnt_namespace *sus_mount_learn_pop(void)
 
 static int sus_mount_learn_ns_walk(struct mnt_namespace *ns)
 {
+    char pathbuf[MH_DYNAMIC_PATH_MAX];
+    char relbuf[MH_DYNAMIC_PATH_MAX];
     SUS_MOUNT_ITER_TYPE pos;
     unsigned int seen = 0;
     int learned = 0;
@@ -1825,13 +1869,15 @@ static int sus_mount_learn_ns_walk(struct mnt_namespace *ns)
         r = SUS_MOUNT_ITER_MOUNT(pos);
         if (SUS_MOUNT_MNT_NOT_IN_NS(r, ns))
             continue;
-        if (!sus_mount_is_ours(r))
+        if (!mh_mount_is_ours_buf(r, pathbuf, sizeof(pathbuf),
+                                  relbuf, sizeof(relbuf)))
             continue;
-        shown = sus_mount_shown_id_from(r);
-        if (shown > 0 && shown != (int)r->mnt_id) {
-            sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
+        shown = sus_mount_shown_id_from(r, pathbuf, sizeof(pathbuf),
+                                        relbuf, sizeof(relbuf));
+        if (shown > 0 && shown != (int)r->mnt_id &&
+            sus_mount_idmap_add((int)r->mnt_id, shown,
+                                r->mnt.mnt_sb->s_dev))
             learned++;
-        }
     }
     rcu_read_unlock();
     sus_mount_ns_walk_end();
@@ -2244,6 +2290,11 @@ static bool kr_clone_mnt_ok;
  * shown id is learned at the RETURN (mnt_parent/mnt_mountpoint exist then), and the
  * acceptance rule is the scan's, so this cannot widen what is hidden - a bind of an already
  * recorded filesystem needs no record at all. */
+/* Counters distinguish "ours" from "changed state": a mount attached after
+ * the enable is seen once; recorded/subtree/adopted/subtree count only first
+ * adoption or a real update (rehome, new identity key, id-map change), while
+ * pathfail counts a top mount that is not ours.  Re-adopting a mount that is
+ * already known therefore counts nothing and logs nothing. */
 static atomic_t n_newmnt_seen = ATOMIC_INIT(0);
 static atomic_t n_newmnt_recorded = ATOMIC_INIT(0);
 static atomic_t n_newmnt_pathfail = ATOMIC_INIT(0);
@@ -2257,14 +2308,22 @@ static atomic_t n_prop_subtree = ATOMIC_INIT(0);
  * not only the mountpoint path: a clone_mnt() result can already carry a
  * KSU-range id (from the source or the result-root test) while its attach
  * destination is an unprotected path, and its shown-id mapping (plus identity
- * when protection is intrinsic) still has to be learned here. */
-static bool sus_mount_adopt_attached(struct mount *r)
+ * when protection is intrinsic) still has to be learned here.
+ *
+ * Returns true when the mount is ours.  @changed, when non-NULL, is set to
+ * true only if this call changed runtime state (rehomed an id, inserted an
+ * identity key or added/updated an id-map pair); re-adopting an already known
+ * mount is a no-op so callers do not inflate their "recorded" counters or log
+ * the same mount again. */
+static bool sus_mount_adopt_attached(struct mount *r, bool *changed)
 {
     char buf[MH_DYNAMIC_PATH_MAX];
     char relbuf[MH_DYNAMIC_PATH_MAX];
-    bool identity_ok;
+    bool identity_ok, learned = false;
     int old_id;
 
+    if (changed)
+        *changed = false;
     if (!r || !r->mnt.mnt_sb || !r->mnt.mnt_root)
         return false;
     mh_maybe_record_root(r, buf, sizeof(buf), GFP_ATOMIC);
@@ -2282,44 +2341,110 @@ static bool sus_mount_adopt_attached(struct mount *r)
     if (old_id > 0) {
         atomic_inc(&n_clone_mnt_released);
         sus_mount_ida_release_atomic(old_id);
+        learned = true;
     }
-    if (identity_ok)
-        sus_mount_ident_add(r);
-    sus_mount_note_id(r);
-    MH_LOGI("sus_mount: learned mount (mnt_id %d, devname %s)\n",
-            r->mnt_id, r->mnt_devname ? r->mnt_devname : "none");
+    if (identity_ok && sus_mount_ident_add(r))
+        learned = true;
+    if (sus_mount_note_id(r, buf, sizeof(buf), relbuf, sizeof(relbuf)))
+        learned = true;
+    /* Re-adopting an already known mount (for example a moved tree whose
+     * children were learned before) changes nothing and must not spam the log. */
+    if (learned)
+        MH_LOGI("sus_mount: learned mount (mnt_id %d, devname %s)\n",
+                r->mnt_id, r->mnt_devname ? r->mnt_devname : "none");
+    if (changed)
+        *changed = learned;
     return true;
 }
 
-/* kernel fs/namespace.c next_mnt(), for walking the just-attached subtree
- * without leaving it.  Callers hold namespace_sem across the attach and this
- * return probe, so the child lists cannot change underneath the walk. */
-static struct mount *mh_next_mnt(struct mount *p, struct mount *root)
+/* Next mount after @p's whole subtree within @root: next_mnt() with @p's
+ * children ignored.  Used to leave a pre-existing destination subtree out of
+ * the just-attached walk instead of descending into it. */
+static struct mount *mh_next_mnt_after_subtree(struct mount *p, struct mount *root)
 {
-    struct list_head *next = p->mnt_mounts.next;
+    while (p != root) {
+        struct list_head *next = p->mnt_child.next;
 
-    if (next == &p->mnt_mounts) {
-        while (1) {
-            if (p == root)
-                return NULL;
-            next = p->mnt_child.next;
-            if (next != &p->mnt_parent->mnt_mounts)
-                break;
-            p = p->mnt_parent;
-        }
+        if (next != &p->mnt_parent->mnt_mounts)
+            return list_entry(next, struct mount, mnt_child);
+        p = p->mnt_parent;
     }
-    return list_entry(next, struct mount, mnt_child);
+    return NULL;
+}
+
+/* kernel fs/namespace.c next_mnt() with @skip and its whole subtree omitted.
+ * The sibling climb inside mh_next_mnt_after_subtree() can also land on @skip,
+ * so skip it there too rather than only when it is the immediate next child.
+ * Callers hold namespace_sem across the attach and this return probe, so the
+ * child lists cannot change underneath the walk. */
+static struct mount *mh_next_mnt(struct mount *p, struct mount *root,
+                                 struct mount *skip)
+{
+    struct mount *next;
+
+    if (skip && p == skip) {
+        next = mh_next_mnt_after_subtree(p, root);
+    } else {
+        struct list_head *child = p->mnt_mounts.next;
+
+        if (child != &p->mnt_mounts)
+            next = list_entry(child, struct mount, mnt_child);
+        else
+            next = mh_next_mnt_after_subtree(p, root);
+    }
+    while (next && next == skip)
+        next = mh_next_mnt_after_subtree(next, root);
+    return next;
 }
 
 struct sus_mount_newmnt_state {
     struct mount *m;
+    struct mount *skip;		/* pre-existing destination mount to leave out */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+    struct mount *anchor;	/* topmost_overmount(source_mnt) at entry */
+    struct list_head *tail;	/* anchor->mnt_mounts.prev at entry */
+#endif
 };
 
 static int sus_mount_newmnt_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
     struct sus_mount_newmnt_state *st = (struct sus_mount_newmnt_state *)ri->data;
+    struct mount *m = (struct mount *)regs->regs[0];	/* source_mnt */
 
-    st->m = (struct mount *)regs->regs[0];	/* source_mnt */
+    st->m = m;
+    st->skip = NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+    st->anchor = NULL;
+    st->tail = NULL;
+    /* 6.17/6.18 attach_recursive_mnt() has no top_mnt argument, and 6.18's
+     * destination is an opaque stack object that is never dereferenced here.
+     * Remember the source tree's topmost overmount and where its child list
+     * ended before the attach; if the destination already carried a mount,
+     * the commit loop later moves that mount under this anchor and appends it
+     * to anchor->mnt_mounts, which identifies it without the destination. */
+    if (mh_ptr_plausible(m)) {
+        struct mount *top = m;
+
+        while (top->overmount) {
+            if (!mh_ptr_plausible(top->overmount)) {
+                top = NULL;
+                break;
+            }
+            top = top->overmount;
+        }
+        if (top) {
+            st->anchor = top;
+            st->tail = top->mnt_mounts.prev;
+        }
+    }
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+    /* 6.6..6.16 attach_recursive_mnt(source_mnt, top_mnt, dest_mp, flags):
+     * under MNT_TREE_BENEATH (BIT(1), enum mnt_tree_flags_t) the pre-existing
+     * top_mnt is moved under source_mnt and appended to its child list. */
+    if (((unsigned long)regs->regs[3] & 2UL) &&
+        mh_ptr_plausible((void *)regs->regs[1]))
+        st->skip = (struct mount *)regs->regs[1];
+#endif
     return 0;
 }
 
@@ -2327,6 +2452,7 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
 {
     struct sus_mount_newmnt_state *st = (struct sus_mount_newmnt_state *)ri->data;
     struct mount *r = st->m;
+    struct mount *skip = st->skip;
 
     if (!mh_ptr_plausible(r) || (long)regs_return_value(regs) != 0)
         return 0;			/* the attach failed: nothing was mounted */
@@ -2335,10 +2461,27 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
      * mountpoint path to test and no parent chain for the shown id. */
     if (!r->mnt_parent || r->mnt_parent == r)
         return 0;
-    if (sus_mount_adopt_attached(r))
-        atomic_inc(&n_newmnt_recorded);
-    else
-        atomic_inc(&n_newmnt_pathfail);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+    if (st->anchor && st->tail &&
+        st->anchor->mnt_mounts.prev != st->tail &&
+        st->anchor->mnt_mounts.prev != &st->anchor->mnt_mounts) {
+        struct mount *q = list_entry(st->anchor->mnt_mounts.prev,
+                                     struct mount, mnt_child);
+
+        if (mh_ptr_plausible(q) && q != r && q->mnt_parent == st->anchor)
+            skip = q;
+    }
+#endif
+    {
+        bool ours = false, top_changed = false;
+
+        ours = sus_mount_adopt_attached(r, &top_changed);
+        if (!ours) {
+            atomic_inc(&n_newmnt_pathfail);
+        } else if (top_changed) {
+            atomic_inc(&n_newmnt_recorded);
+        }
+    }
     /* A recursive bind/move can hide a whole copied subtree under the new
      * mountpoint even though its source mounts were unprotected (for example
      * rbind /data onto /data/adb/x).  Each child was cloned with a small id
@@ -2350,13 +2493,23 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
      * walk is not conditional on the top's own verdict.  Clones already
      * rehomed by clone_mnt() still need their identity and shown-id mapping
      * learned here, which is why the walk is also not limited to path-hidden
-     * destinations. */
+     * destinations.
+     *
+     * attach_recursive_mnt() can also move a pre-existing destination mount
+     * under the new source tree (6.6..6.16 with MNT_TREE_BENEATH; 6.17/6.18
+     * whenever the destination already had a mount).  That subtree is not part
+     * of the source tree and must not be adopted or walked again here; @skip
+     * omits it and its descendants. */
     if (!list_empty(&r->mnt_mounts)) {
         struct mount *p;
 
-        for (p = mh_next_mnt(r, r); p; p = mh_next_mnt(p, r))
-            if (sus_mount_adopt_attached(p))
+        for (p = mh_next_mnt(r, r, skip); p;
+             p = mh_next_mnt(p, r, skip)) {
+            bool child_changed = false;
+
+            if (sus_mount_adopt_attached(p, &child_changed) && child_changed)
                 atomic_inc(&n_newmnt_subtree);
+        }
     }
     return 0;
 }
@@ -2406,17 +2559,23 @@ static int sus_mount_propagate_ret(struct kretprobe_instance *ri, struct pt_regs
         return 0;
     hlist_for_each_entry(child, head, mnt_hash) {
         struct mount *p;
+        bool changed = false;
 
         if (!mh_ptr_plausible(child) || !child->mnt_parent ||
             child->mnt_parent == child)
             continue;
         atomic_inc(&n_prop_trees);
-        if (sus_mount_adopt_attached(child))
+        if (sus_mount_adopt_attached(child, &changed) && changed)
             atomic_inc(&n_prop_adopted);
         if (!list_empty(&child->mnt_mounts)) {
-            for (p = mh_next_mnt(child, child); p; p = mh_next_mnt(p, child))
-                if (sus_mount_adopt_attached(p))
+            for (p = mh_next_mnt(child, child, NULL); p;
+                 p = mh_next_mnt(p, child, NULL)) {
+                bool sub_changed = false;
+
+                if (sus_mount_adopt_attached(p, &sub_changed) &&
+                    sub_changed)
                     atomic_inc(&n_prop_subtree);
+            }
         }
     }
     return 0;
@@ -2843,6 +3002,8 @@ module_param_cb(mount_stat, &sus_mount_stat_ops, NULL, 0400);
 
 static int sus_mount_show_pre(struct kprobe *kp, struct pt_regs *regs)
 {
+    char pathbuf[MH_DYNAMIC_PATH_MAX];
+    char relbuf[MH_DYNAMIC_PATH_MAX];
     struct vfsmount *mnt = (struct vfsmount *)regs->regs[1];
     struct mount *r;
 
@@ -2852,7 +3013,8 @@ static int sus_mount_show_pre(struct kprobe *kp, struct pt_regs *regs)
     /* Cheap path first, and NOT only the id: a KSU mount in a namespace the
      * marking scan never reached (the zygote's, hence every app's) keeps a normal
      * id - see the identity note above sus_mount_is_ours(). */
-    if (!sus_mount_is_ours(r)) {
+    if (!mh_mount_is_ours_buf(r, pathbuf, sizeof(pathbuf),
+                              relbuf, sizeof(relbuf))) {
         /* This mount is not ours but carries this id right now, which is proof the
          * id was recycled if we ever learned it (see the idmap note above). */
         sus_mount_idmap_drop((int)r->mnt_id);
@@ -2868,7 +3030,7 @@ static int sus_mount_show_pre(struct kprobe *kp, struct pt_regs *regs)
      * touched at all, it must be able to see its own mounts. */
     if (sus_mount_is_su_domain())
         return 0;
-    sus_mount_note_id(r);
+    sus_mount_note_id(r, pathbuf, sizeof(pathbuf), relbuf, sizeof(relbuf));
     atomic_inc(&n_ident_hits);
     regs->pc = regs->regs[30];   /* skip this mount line */
     /* These show_* callbacks return int and x0 still holds seq_file*.
@@ -3970,10 +4132,12 @@ static void sus_mount_unregister(void)
         kr_propagate_ok = false;
     }
     mount_registered = false;
-    mutex_unlock(&sus_mount_ctl_lock);
     /* Probes are gone; give back any small id still parked for a tree walk
-     * that was interrupted by the unregister. */
+     * that was interrupted by the unregister.  Flush before releasing the
+     * control mutex so a concurrent re-register cannot arm a new tree walk
+     * into slots that are still being cleared. */
     mh_clone_handoff_flush_all();
+    mutex_unlock(&sus_mount_ctl_lock);
 }
 
 void mount_hide_layer_exit(void)
